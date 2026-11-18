@@ -95,6 +95,9 @@ jobs:
         CHECKIN_HUMANIZE: true
         CHECKIN_WAIT_TIMEOUT_MS: 120000
         ANYROUTER_ACCOUNTS: ${{ secrets.ANYROUTER_ACCOUNTS }}
+        COOKIE_CLOUD_HOST: ${{ secrets.COOKIE_CLOUD_HOST }}
+        COOKIE_CLOUD_UUID: ${{ secrets.COOKIE_CLOUD_UUID }}
+        COOKIE_CLOUD_PASSWORD: ${{ secrets.COOKIE_CLOUD_PASSWORD }}
         PROVIDERS: ${{ secrets.PROVIDERS }}
         DINGDING_WEBHOOK: ${{ secrets.DINGDING_WEBHOOK }}
         EMAIL_USER: ${{ secrets.EMAIL_USER }}

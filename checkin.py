@@ -34,11 +34,13 @@ from utils.browser import (
 	wait_for_waf_ready,
 )
 from utils.config import AccountConfig, AppConfig, load_accounts_config
+from utils.cookiecloud import CookieCloudError, sync_cookiecloud_accounts
 from utils.debug import debug_print, is_debug_enabled
 from utils.notify import notify
 from utils.proxy import get_playwright_proxy, get_proxy_server
 
 load_dotenv()
+load_dotenv('.dev.env')
 
 BALANCE_HASH_FILE = 'balance_hash.txt'
 
@@ -362,11 +364,14 @@ async def check_in_account(account: AccountConfig, account_index: int, app_confi
 
 	print(f'[INFO] {account_name}: Using provider "{account.provider}" ({provider_config.domain})')
 
-	# 邮箱密码优先
+	# 同步成功的 CookieCloud session 优先，否则使用原有邮箱密码登录流程。
 	all_cookies = None
 	resolved_api_user: str | None = None
 	auth_method = None
-	if account.has_login_credentials():
+	if account.cookiecloud and account.cookies:
+		all_cookies = await prepare_cookies(account_name, provider_config, parse_cookies(account.cookies))
+		auth_method = 'CookieCloud session'
+	elif account.has_login_credentials():
 		print(f'[INFO] {account_name}: Attempting email/password login (priority)...')
 		assert account.email is not None and account.password is not None
 		login_result = await login_with_credentials(
@@ -493,6 +498,16 @@ async def main():
 	if is_debug_enabled():
 		for provider_name, provider in sorted(app_config.providers.items()):
 			print(f'[INFO] Provider "{provider_name}": use_proxy={provider.use_proxy}')
+
+	try:
+		synced_count = await sync_cookiecloud_accounts(app_config)
+		if synced_count:
+			print(f'[CookieCloud] Updated sessions for {synced_count} account(s) in ANYROUTER_ACCOUNTS')
+	except CookieCloudError as exc:
+		error_msg = f'[FAILED] CookieCloud sync failed: {exc}'
+		print(error_msg)
+		notify.push_message('AnyRouter Check-in Alert', error_msg, msg_type='text')
+		sys.exit(1)
 
 	accounts = load_accounts_config()
 	if not accounts:

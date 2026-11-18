@@ -155,6 +155,7 @@ class AccountConfig:
 	name: str | None = None
 	email: str | None = None
 	password: str | None = None
+	cookiecloud: bool = False
 
 	@classmethod
 	def from_dict(cls, data: dict, index: int) -> 'AccountConfig':
@@ -169,6 +170,7 @@ class AccountConfig:
 			name=name if name else None,
 			email=data.get('email'),
 			password=data.get('password'),
+			cookiecloud=data.get('cookiecloud', False),
 		)
 
 	def has_login_credentials(self) -> bool:
@@ -203,6 +205,10 @@ def load_accounts_config() -> list[AccountConfig] | None:
 		for i, account_dict in enumerate(accounts_data):
 			if not isinstance(account_dict, dict):
 				print(f'ERROR: Account {i + 1} configuration format is incorrect')
+				return None
+
+			if not isinstance(account_dict.get('cookiecloud', False), bool):
+				print(f'ERROR: Account {i + 1} cookiecloud field must be true or false')
 				return None
 
 			if 'api_user' not in account_dict:

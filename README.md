@@ -21,6 +21,7 @@
 - ✅ 单个/多账号自动签到
 - ✅ 多种机器人通知（可选）
 - ✅ 绕过 WAF 限制
+- ✅ 从 CookieCloud 自动同步 session
 
 ## 使用方法
 
@@ -133,6 +134,34 @@
 - 请求 200，但出现 Error 1040（08004）：Too many connections，官方数据库问题，目前已修复，但遇到几次了，详见 [#7](https://github.com/millylee/anyrouter-check-in/issues/7)
 
 ## 配置示例
+
+### CookieCloud 自动同步 session
+
+在浏览器中安装 [CookieCloud](https://github.com/easychen/CookieCloud) 扩展，登录 AnyRouter，并将 `anyrouter.top` 的 cookie 同步到你的 CookieCloud 服务。在 `.env` 或开发配置 `.dev.env` 中填写：
+
+```dotenv
+COOKIE_CLOUD_HOST=http://192.168.31.131:8765
+COOKIE_CLOUD_UUID=your_uuid
+COOKIE_CLOUD_PASSWORD=your_password
+ANYROUTER_ACCOUNTS=[{"name":"主账号","api_user":"12345"}]
+```
+
+运行 `uv run checkin.py` 时，脚本先请求 CookieCloud 的 `/get/{uuid}`，在本地解密数据，再将最新 `session` 注入当前进程的 `ANYROUTER_ACCOUNTS`。同步成功的账号优先使用 CookieCloud session，已有邮箱、密码及其他 cookie 均保留。`api_user` 仍需填写为该浏览器账号的 `new-api-user` 值。
+
+需要将更新后的账号配置保存到本地 `.env` 时，可单独运行同步命令：
+
+```bash
+uv run python scripts/sync_cookiecloud.py --env-file .dev.env --write-env .env
+```
+
+该命令只更新目标文件中的 `ANYROUTER_ACCOUNTS`，保留其他配置，不启动浏览器或执行签到。省略 `--write-env` 可检查拉取、解密和注入流程，日志只显示账号数量。
+
+- 配置 CookieCloud 后默认同步 `anyrouter` 账号；账号设置 `"cookiecloud": false` 可关闭同步，其他 provider 设置 `"cookiecloud": true` 可开启同步，域名取自 `PROVIDERS`。
+- 同一服务域名只同步一个账号，防止将同一浏览器 session 分配给多个账号。多账号配置中，为其他同域名账号设置 `"cookiecloud": false`。
+- 同步会过滤过期 session；缺少 session、存在多个不同 session 或拉取失败时终止运行，错误信息会通过现有通知渠道发送。
+- 环境变量优先于 dotenv 文件；签到脚本先加载 `.env`，再从 `.dev.env` 补充缺少的配置。这两个文件均已加入 Git 忽略规则。
+
+GitHub Actions 使用时，在 `production` 的 Environment secrets 中添加 `COOKIE_CLOUD_HOST`、`COOKIE_CLOUD_UUID`、`COOKIE_CLOUD_PASSWORD` 和 `ANYROUTER_ACCOUNTS`。工作流会在当次运行中更新账号配置；本地地址 `192.168.31.131` 需要同局域网的 self-hosted runner，GitHub 托管 runner 则需要可访问的 CookieCloud 地址。
 
 ### 基础配置（向后兼容）
 
