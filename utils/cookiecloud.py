@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 import time
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from urllib.parse import quote, urlparse
 
@@ -148,35 +149,53 @@ def find_session(cookie_data: dict, hostname: str) -> str:
 	return value
 
 
-def find_auth_cookies(cookie_data: dict, hostname: str, *, prefer_refresh: bool = False) -> dict[str, str]:
-	"""Extract auth cookies for a hostname, supporting New API v1.0 new_api_refresh and legacy session."""
-	if prefer_refresh:
-		candidates, _, _ = _find_cookie_candidates(
-			cookie_data,
-			hostname,
-			REFRESH_COOKIE_NAME,
-			REFRESH_COOKIE_PATHS,
+def find_auth_cookies(cookie_data: dict, hostname: str, *, bearer: bool = False) -> dict[str, str]:
+	"""Extract auth cookies for a hostname.
+
+	New API v1.0+ Bearer providers (e.g. anyrouter) only accept the rotating ``new_api_refresh`` cookie;
+	the legacy ``session`` cookie is no longer an accepted credential there, so it is not used as fallback.
+	Legacy session-mode providers use the root-path ``session`` cookie.
+	"""
+	if not bearer:
+		return {'session': find_session(cookie_data, hostname)}
+
+	candidates, seen_domains, expired_count = _find_cookie_candidates(
+		cookie_data,
+		hostname,
+		REFRESH_COOKIE_NAME,
+		REFRESH_COOKIE_PATHS,
+	)
+	if not candidates:
+		seen = ', '.join(sorted(seen_domains)) or 'none'
+		raise CookieCloudError(
+			f'No valid {REFRESH_COOKIE_NAME} for {hostname}; log in and sync the CookieCloud extension '
+			f'({REFRESH_COOKIE_NAME} domains seen in data: {seen}; expired/skipped matches: {expired_count})'
 		)
-		if len(candidates) > 1:
-			raise CookieCloudError(
-				f'Multiple {REFRESH_COOKIE_NAME} cookies for {hostname}; keep one active browser account in CookieCloud'
-			)
-		if len(candidates) == 1:
-			value, expires = next(iter(candidates.items()))
-			_log_matched_cookie(hostname, REFRESH_COOKIE_NAME, value, expires)
-			return {REFRESH_COOKIE_NAME: value}
-
-	return {'session': find_session(cookie_data, hostname)}
+	if len(candidates) > 1:
+		raise CookieCloudError(
+			f'Multiple {REFRESH_COOKIE_NAME} cookies for {hostname}; keep one active browser account in CookieCloud'
+		)
+	value, expires = next(iter(candidates.items()))
+	_log_matched_cookie(hostname, REFRESH_COOKIE_NAME, value, expires)
+	return {REFRESH_COOKIE_NAME: value}
 
 
-async def sync_cookiecloud_accounts(app_config: AppConfig) -> int:
-	"""Update the process environment atomically, preserving other account fields."""
+@dataclass
+class CookieCloudSyncResult:
+	"""Outcome of a CookieCloud sync run."""
+
+	synced: int = 0
+	targets: int = 0
+	errors: list[str] = field(default_factory=list)
+
+
+def _read_cookiecloud_settings() -> tuple[str, str, str] | None:
 	keys = ('COOKIE_CLOUD_HOST', 'COOKIE_CLOUD_UUID', 'COOKIE_CLOUD_PASSWORD')
 	values = [os.getenv(key, '') for key in keys]
 	values[0] = values[0].strip()
 	values[1] = values[1].strip()
 	if not any(values):
-		return 0
+		return None
 	if not all(values):
 		raise CookieCloudError(f'CookieCloud requires {", ".join(keys)}')
 	host, uuid, password = values
@@ -187,54 +206,128 @@ async def sync_cookiecloud_accounts(app_config: AppConfig) -> int:
 		server.port
 	except ValueError as exc:
 		raise CookieCloudError('COOKIE_CLOUD_HOST must be an HTTP(S) URL without query or fragment') from exc
-	try:
-		accounts = json.loads(os.getenv('ANYROUTER_ACCOUNTS', ''))
-	except ValueError as exc:
-		raise CookieCloudError('ANYROUTER_ACCOUNTS must be a JSON array before CookieCloud sync') from exc
-	if not isinstance(accounts, list) or not all(isinstance(account, dict) for account in accounts):
-		raise CookieCloudError('ANYROUTER_ACCOUNTS must be a JSON array of account objects')
+	return host, uuid, password
 
-	targets: dict[str, tuple[dict, bool]] = {}
+
+def _select_targets(
+	accounts: list[dict], app_config: AppConfig, *, strict: bool, errors: list[str]
+) -> dict[str, tuple[dict, bool]]:
+	"""Pick at most one account per hostname; explicit ``cookiecloud: true`` wins over the anyrouter default."""
+
+	def fail(message: str) -> None:
+		if strict:
+			raise CookieCloudError(message)
+		errors.append(message)
+
+	by_host: dict[str, list[tuple[dict, bool, bool]]] = {}
 	for index, account in enumerate(accounts):
 		provider_name = account.get('provider', 'anyrouter')
 		if not isinstance(provider_name, str):
-			raise CookieCloudError(f'Account {index + 1}: provider must be a string')
-		enabled = account.get('cookiecloud', provider_name == 'anyrouter')
+			fail(f'Account {index + 1}: provider must be a string')
+			continue
+		explicit = account.get('cookiecloud')
+		enabled = explicit if explicit is not None else provider_name == 'anyrouter'
 		if not isinstance(enabled, bool):
-			raise CookieCloudError(f'Account {index + 1}: cookiecloud must be true or false')
+			fail(f'Account {index + 1}: cookiecloud must be true or false')
+			continue
 		if not enabled:
 			continue
 		provider = app_config.get_provider(provider_name)
 		if not provider:
-			raise CookieCloudError(f'Account {index + 1}: unknown provider')
+			fail(f'Account {index + 1}: unknown provider')
+			continue
 		hostname = urlparse(provider.domain).hostname
 		if not hostname:
-			raise CookieCloudError(f'Account {index + 1}: provider domain must contain a hostname')
-		if hostname in targets:
-			raise CookieCloudError(
-				f'Multiple accounts use {hostname}; set cookiecloud=false on accounts that should not sync'
-			)
-		if not account.get('api_user'):
-			raise CookieCloudError(f'Account {index + 1}: CookieCloud session login requires api_user')
-		targets[hostname] = (account, provider.uses_bearer_auth())
-	if not targets:
-		return 0
+			fail(f'Account {index + 1}: provider domain must contain a hostname')
+			continue
+		bearer = provider.uses_bearer_auth()
+		# api_user is only needed for legacy session auth (new-api-user header); Bearer providers resolve it via refresh.
+		if not bearer and not account.get('api_user'):
+			fail(f'Account {index + 1}: CookieCloud session login requires api_user for provider "{provider_name}"')
+			continue
+		by_host.setdefault(hostname, []).append((account, bearer, explicit is True))
 
-	data = await fetch_cookiecloud(host, uuid, password)
-	for hostname, (account, prefer_refresh) in targets.items():
-		cookies = account.get('cookies')
-		if cookies is None:
-			cookies = {}
-		if isinstance(cookies, str):
-			cookies = dict(part.strip().split('=', 1) for part in cookies.split(';') if '=' in part)
-		if not isinstance(cookies, dict):
-			raise CookieCloudError('Account cookies must be a JSON object or cookie header string')
-		auth_cookies = find_auth_cookies(data['cookie_data'], hostname, prefer_refresh=prefer_refresh)
-		account['cookies'] = {**cookies, **auth_cookies}
+	targets: dict[str, tuple[dict, bool]] = {}
+	for hostname, candidates in by_host.items():
+		explicit_candidates = [c for c in candidates if c[2]]
+		chosen = explicit_candidates or candidates
+		if len(chosen) > 1:
+			fail(
+				f'Multiple accounts use {hostname}; set cookiecloud=false on accounts that should not sync '
+				f'(CookieCloud skipped for {hostname})'
+			)
+			continue
+		account, bearer, _ = chosen[0]
+		targets[hostname] = (account, bearer)
+	return targets
+
+
+async def sync_cookiecloud_accounts(app_config: AppConfig, *, strict: bool = True) -> CookieCloudSyncResult:
+	"""Fetch CookieCloud and store auth cookies as ``cookiecloud_cookies`` on each target account.
+
+	Static ``cookies`` are left untouched so they remain available as a separate fallback auth method.
+
+	strict=True (CLI): any error raises CookieCloudError and the environment stays unchanged.
+	strict=False (check-in): errors are collected in ``result.errors``; selected accounts are still marked
+	``cookiecloud: true`` so they stay loadable and can fall back to other auth methods.
+	"""
+	result = CookieCloudSyncResult()
+	try:
+		settings = _read_cookiecloud_settings()
+	except CookieCloudError as exc:
+		if strict:
+			raise
+		result.errors.append(str(exc))
+		settings = None
+		configured = True
+	else:
+		configured = settings is not None
+	if not configured:
+		return result
+
+	try:
+		accounts = json.loads(os.getenv('ANYROUTER_ACCOUNTS', ''))
+	except ValueError as exc:
+		if strict:
+			raise CookieCloudError('ANYROUTER_ACCOUNTS must be a JSON array before CookieCloud sync') from exc
+		result.errors.append('ANYROUTER_ACCOUNTS must be a JSON array before CookieCloud sync')
+		return result
+	if not isinstance(accounts, list) or not all(isinstance(account, dict) for account in accounts):
+		if strict:
+			raise CookieCloudError('ANYROUTER_ACCOUNTS must be a JSON array of account objects')
+		result.errors.append('ANYROUTER_ACCOUNTS must be a JSON array of account objects')
+		return result
+
+	targets = _select_targets(accounts, app_config, strict=strict, errors=result.errors)
+	result.targets = len(targets)
+	if not targets:
+		return result
+
+	data: dict | None = None
+	if settings is not None:
+		try:
+			data = await fetch_cookiecloud(*settings)
+		except CookieCloudError as exc:
+			if strict:
+				raise
+			result.errors.append(str(exc))
+
+	for hostname, (account, bearer) in targets.items():
 		account['cookiecloud'] = True
+		if data is None:
+			continue
+		try:
+			auth_cookies = find_auth_cookies(data['cookie_data'], hostname, bearer=bearer)
+		except CookieCloudError as exc:
+			if strict:
+				raise
+			result.errors.append(str(exc))
+			continue
+		account['cookiecloud_cookies'] = auth_cookies
+		result.synced += 1
 		print(
-			f'[CookieCloud] {hostname}: session merged into account '
-			f'(api_user={account.get("api_user")!r}, cookie keys={sorted(account["cookies"].keys())})'
+			f'[CookieCloud] {hostname}: auth cookies stored for account '
+			f'(name={account.get("name")!r}, cookie keys={sorted(auth_cookies.keys())})'
 		)
 	os.environ['ANYROUTER_ACCOUNTS'] = json.dumps(accounts, ensure_ascii=False, separators=(',', ':'))
-	return len(targets)
+	return result

@@ -22,7 +22,7 @@ def main() -> int:
 	args = parser.parse_args()
 	load_dotenv(args.env_file)
 	try:
-		count = asyncio.run(sync_cookiecloud_accounts(AppConfig.load_from_env()))
+		count = asyncio.run(sync_cookiecloud_accounts(AppConfig.load_from_env())).synced
 		if not count:
 			print('[CookieCloud] No accounts selected for sync; check environment configuration')
 			return 1

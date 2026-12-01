@@ -175,6 +175,7 @@ class AccountConfig:
 	password: str | None = None
 	access_token: str | None = None
 	cookiecloud: bool = False
+	cookiecloud_cookies: dict | str | None = None
 
 	@classmethod
 	def from_dict(cls, data: dict, index: int) -> 'AccountConfig':
@@ -192,6 +193,7 @@ class AccountConfig:
 			password=data.get('password'),
 			access_token=data.get('access_token'),
 			cookiecloud=data.get('cookiecloud', False),
+			cookiecloud_cookies=data.get('cookiecloud_cookies'),
 		)
 
 	def get_login_identifier(self) -> str | None:
@@ -250,17 +252,22 @@ def load_accounts_config() -> list[AccountConfig] | None:
 			)
 			has_access_token = bool(account_dict.get('access_token'))
 			has_refresh = _has_refresh_cookie(account_dict.get('cookies'))
+			# CookieCloud 是独立的认证来源：同步结果写入 cookiecloud_cookies，同步失败时其他方式仍可保底。
+			has_cookiecloud = account_dict.get('cookiecloud') is True or bool(account_dict.get('cookiecloud_cookies'))
 
+			# api_user 仅用于旧版 session Cookie 鉴权（new-api-user 请求头）；
+			# New API v1.0+ Bearer 鉴权会从 login/refresh 响应中自动获取用户 ID。
 			if 'api_user' not in account_dict:
-				if not (has_login or has_access_token or has_refresh):
+				if not (has_login or has_access_token or has_refresh or has_cookiecloud):
 					print(
 						f'ERROR: Account {i + 1} missing required field (api_user) - '
-						f'only username/email+password, access_token, or new_api_refresh cookie can omit it'
+						f'only username/email+password, access_token, new_api_refresh cookie '
+						f'or CookieCloud can omit it'
 					)
 					return None
 
-			if not has_cookies and not has_login and not has_access_token:
-				print(f'ERROR: Account {i + 1} must have cookies, access_token, or username/email+password')
+			if not (has_cookies or has_login or has_access_token or has_cookiecloud):
+				print(f'ERROR: Account {i + 1} must have cookies, access_token, username/email+password or CookieCloud')
 				return None
 
 			if 'name' in account_dict and not account_dict['name']:

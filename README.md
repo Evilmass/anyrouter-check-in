@@ -107,13 +107,31 @@
 ]
 ```
 
-**3) 混合配置（账号密码优先，session 作为备选）**
+**3) 混合保底配置（推荐高可用：前一种方式失败自动依次回退）**
+
+单个账号或多个账号都可以在同一条配置里同时填入多种认证方式，脚本按 **CookieCloud → 用户名/邮箱+密码 → `access_token` → 静态 `cookies`** 的顺序自动逐个尝试，直到签到成功：
 
 ```json
 [
   {
-    "name": "混合配置账号",
+    "name": "AnyRouter 主账号（CookieCloud + 密码 + 静态 Cookie 多重保底）",
+    "cookiecloud": true,
     "username": "your_username",
+    "password": "your_password",
+    "cookies": {
+      "new_api_refresh": "备用的new_api_refresh值"
+    }
+  },
+  {
+    "name": "AnyRouter 账号2（密码 + Token 保底）",
+    "username": "account2_username",
+    "password": "account2_password",
+    "access_token": "备用的bearer_token"
+  },
+  {
+    "name": "旧版 Session 站点（密码 + session 保底）",
+    "provider": "agentrouter",
+    "email": "account@example.com",
     "password": "your_password",
     "cookies": {
       "session": "你的session值"
@@ -128,17 +146,19 @@
 ```json
 [
   {
-    "name": "CookieCloud 同步账号",
-    "api_user": "12345"
+    "name": "AnyRouter CookieCloud + 密码保底（无需 api_user）",
+    "cookiecloud": true,
+    "username": "your_username",
+    "password": "your_password"
   },
   {
     "name": "不走 CookieCloud 的账号密码登录",
-    "username": "your_username",
-    "password": "your_password",
+    "username": "your_username2",
+    "password": "your_password2",
     "cookiecloud": false
   },
   {
-    "name": "AgentRouter 开启 CookieCloud",
+    "name": "AgentRouter 开启 CookieCloud（旧版 session 站点需 api_user）",
     "provider": "agentrouter",
     "api_user": "67890",
     "cookiecloud": true
@@ -150,11 +170,11 @@
 
 - `username` / `email` + `password`：**推荐方式**，无需填写 `api_user`。对于 `anyrouter` 等 New API v1.0+ 平台，脚本会先获取 WAF Cookies，再直连 `POST /api/user/login?turnstile=` 获取短期 Bearer `access_token` 完成签到，并在结束后自动调用 `POST /api/user/auth/logout` 释放临时会话；遇到 Turnstile 或二次验证时自动回退至浏览器登录。
 - `access_token` (可选)：直接使用 Bearer Token 鉴权（无需 `api_user`）。
-- `cookies`：Cookie 鉴权方式。New API v1.0+ 平台支持 `{"new_api_refresh": "..."}`（签到前自动调用 `/api/user/auth/refresh` 换取 Bearer Token，可省略 `api_user`）；旧版 NewAPI / OneAPI 平台使用 `{"session": "..."}`。
-- `api_user`：旧版 `session` Cookie 登录时必填（用于 `new-api-user` 请求头）；使用 `username`/`email` + `password`、`access_token` 或 `new_api_refresh` 时可省略。
+- `cookies`：Cookie 鉴权方式。New API v1.0+ 平台支持 `{"new_api_refresh": "..."}`（签到前自动调用 `/api/user/auth/refresh` 换取 Bearer Token，无需 `api_user`）；旧版 NewAPI / OneAPI 平台使用 `{"session": "..."}`。
+- `api_user`：**仅旧版 `session` Cookie 鉴权（如 `agentrouter` 或旧版 NewAPI / OneAPI 站点，需要 `new-api-user` 请求头）时必填**；AnyRouter（New API v1.0+ Bearer 鉴权）所有方式（包括 CookieCloud、账号密码、`access_token`、`new_api_refresh`）均无需填写。
 - `provider` (可选)：指定使用的服务商，默认为 `anyrouter`。
 - `name` (可选)：自定义账号显示名称，用于通知和日志中标识账号。
-- `cookiecloud` (可选)：布尔值，是否对该账号启用 CookieCloud 同步；配置 `COOKIE_CLOUD_*` 后默认仅对 `anyrouter` 开启，若同时使用账号密码登录可显式设为 `false`。
+- `cookiecloud` (可选)：布尔值，是否对该账号启用 CookieCloud 同步；配置 `COOKIE_CLOUD_*` 后默认仅对 `anyrouter` 开启。多账号同域名时，显式设置 `"cookiecloud": true` 的账号优先；CookieCloud 同步失败或 Cookie 过期时会自动回退到同账号配置的其他认证方式。
 
 **默认值说明**：
 
@@ -214,17 +234,17 @@
 COOKIE_CLOUD_HOST=http://192.168.31.131:8765
 COOKIE_CLOUD_UUID=your_uuid
 COOKIE_CLOUD_PASSWORD=your_password
-ANYROUTER_ACCOUNTS=[{"name":"主账号","api_user":"12345"}]
+ANYROUTER_ACCOUNTS=[{"name":"主账号","cookiecloud":true,"username":"your_username","password":"your_password"}]
 ```
 
-运行 `uv run checkin.py` 时，脚本先请求 CookieCloud 的 `/get/{uuid}`，在本地解密数据，再将最新认证 Cookie 注入当前进程的 `ANYROUTER_ACCOUNTS`：
+运行 `uv run checkin.py` 时，脚本先请求 CookieCloud 的 `/get/{uuid}`，在本地解密数据，再将最新认证 Cookie 写入该账号的 `cookiecloud_cookies`（保留账号原有的静态 `cookies`、`username`/`password`、`access_token` 作为保底方式）：
 
-- 对于 `auth_mode: "bearer"` 的平台（如 `anyrouter`），会优先提取 `Path=/api/user/auth` 下的 `new_api_refresh` Cookie，并在签到前调用 `POST /api/user/auth/refresh` 换取短期 Bearer `access_token`；若未找到 `new_api_refresh`，则回退匹配旧版 `session` Cookie。
-- 对于 `auth_mode: "session"` 的旧版平台，提取根路径 `/` 下的 `session` Cookie。
+- 对于 `auth_mode: "bearer"` 的平台（如 `anyrouter`），提取 `Path=/api/user/auth` 下的 `new_api_refresh` Cookie，并在签到前调用 `POST /api/user/auth/refresh` 换取短期 Bearer `access_token`，**无需填写 `api_user`**。
+- 对于 `auth_mode: "session"` 的旧版平台（如 `agentrouter`），提取根路径 `/` 下的 `session` Cookie，仍需填写 `api_user`。
 
-> **注意（Refresh Token 轮换）**：New API v1.0 的 `/api/user/auth/refresh` 每次刷新都会轮换 `new_api_refresh` Cookie，与浏览器共用同一会话时可能导致浏览器端原会话失效。因此对于 AnyRouter 账号，**更推荐使用 `username`/`email` + `password` 登录**；若环境里同时配置了 `COOKIE_CLOUD_*`，请为使用账号密码登录的账号显式添加 `"cookiecloud": false`。
+> **注意（Refresh Token 轮换）**：New API v1.0 的 `/api/user/auth/refresh` 每次刷新都会轮换 `new_api_refresh` Cookie，与浏览器共用同一会话时可能导致浏览器端原会话失效。建议同时配置 `username`/`email` + `password` 作为保底，或直接为该账号设置 `"cookiecloud": false` 走账号密码登录。
 
-同步成功的账号优先使用 CookieCloud Cookie，已有用户名/邮箱、密码及其他 cookie 均保留。目前启用 CookieCloud 同步的账号仍需填写 `api_user`。
+同步成功的账号优先尝试 CookieCloud Cookie；若 CookieCloud 拉取失败（如服务返回 502 / 超时 / 缺少有效 Cookie）或同步到的 Cookie 刷新失败，脚本**不会中止运行**，仅记录告警并自动依次回退到该账号配置的其他认证方式（账号密码 → `access_token` → 静态 `cookies`）。
 
 需要将更新后的账号配置保存到本地 `.env` 时，可单独运行同步命令：
 
@@ -235,8 +255,8 @@ uv run python scripts/sync_cookiecloud.py --env-file .dev.env --write-env .env
 该命令只更新目标文件中的 `ANYROUTER_ACCOUNTS`，保留其他配置，不启动浏览器或执行签到。省略 `--write-env` 可检查拉取、解密和注入流程，日志只显示账号数量。
 
 - 配置 CookieCloud 后默认同步 `anyrouter` 账号；账号设置 `"cookiecloud": false` 可关闭同步，其他 provider 设置 `"cookiecloud": true` 可开启同步，域名取自 `PROVIDERS`。
-- 同一服务域名只同步一个账号，防止将同一浏览器 session 分配给多个账号。多账号配置中，为其他同域名账号设置 `"cookiecloud": false`。
-- 同步会过滤过期 session；缺少 session、存在多个不同 session 或拉取失败时终止运行，错误信息会通过现有通知渠道发送。
+- 同一服务域名只同步一个账号，防止将同一浏览器 session 分配给多个账号。多账号同域名时，显式设置了 `"cookiecloud": true` 的账号会优先被选中，其他账号无需额外配置即可继续走各自的认证方式。
+- 同步会过滤过期 Cookie；签到主流程中遇到拉取失败或缺少 Cookie 仅发送告警并继续执行其他认证方式，命令行工具 `scripts/sync_cookiecloud.py` 仍保持严格模式失败退出。
 - 环境变量优先于 dotenv 文件；签到脚本先加载 `.env`，再从 `.dev.env` 补充缺少的配置。这两个文件均已加入 Git 忽略规则。
 
 GitHub Actions 使用时，在 `production` 的 Environment secrets 中添加 `COOKIE_CLOUD_HOST`、`COOKIE_CLOUD_UUID`、`COOKIE_CLOUD_PASSWORD` 和 `ANYROUTER_ACCOUNTS`。工作流会在当次运行中更新账号配置；本地地址 `192.168.31.131` 需要同局域网的 self-hosted runner，GitHub 托管 runner 则需要可访问的 CookieCloud 地址。

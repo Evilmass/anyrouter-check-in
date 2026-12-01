@@ -8,6 +8,8 @@ import hashlib
 import json
 import os
 import sys
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
 from datetime import datetime
 from urllib.parse import urlparse
 
@@ -676,8 +678,87 @@ def format_check_in_notification(detail: dict) -> str:
 	return '\n'.join(lines)
 
 
+@dataclass
+class ResolvedAuth:
+	"""某一种认证方式解析出的请求凭据。"""
+
+	cookies: dict[str, str]
+	api_user: str | None = None
+	access_token: str | None = None
+	session_sid: str | None = None
+	should_logout: bool = False
+
+
+AuthResolver = Callable[[], Awaitable[ResolvedAuth | None]]
+
+
+def build_auth_methods(account: AccountConfig, account_name: str, provider_config) -> list[tuple[str, AuthResolver]]:
+	"""按优先级构造该账号所有可用的认证方式，前一种失败时依次回退到下一种。
+
+	顺序：CookieCloud 同步 Cookie -> 用户名/邮箱+密码 -> access_token -> 静态 cookies。
+	"""
+	methods: list[tuple[str, AuthResolver]] = []
+
+	cloud_cookies = parse_cookies(account.cookiecloud_cookies)
+	if account.cookiecloud and cloud_cookies:
+
+		async def resolve_cookiecloud() -> ResolvedAuth | None:
+			cookies = await prepare_cookies(account_name, provider_config, cloud_cookies)
+			return None if cookies is None else ResolvedAuth(cookies=cookies, api_user=account.api_user)
+
+		methods.append(('CookieCloud cookies', resolve_cookiecloud))
+
+	if account.has_login_credentials():
+		identifier = account.get_login_identifier()
+		password = account.password
+		assert identifier is not None and password is not None
+
+		async def resolve_credentials() -> ResolvedAuth | None:
+			login_result = await login_with_credentials(
+				account_name,
+				provider_config,
+				account.provider,
+				identifier,
+				password,
+			)
+			if not login_result:
+				return None
+			return ResolvedAuth(
+				cookies=login_result.cookies,
+				api_user=login_result.api_user or account.api_user,
+				access_token=login_result.access_token,
+				session_sid=login_result.session_sid,
+				should_logout=login_result.should_logout,
+			)
+
+		methods.append(('username/email + password', resolve_credentials))
+
+	static_cookies = parse_cookies(account.cookies)
+	if account.access_token:
+		access_token = account.access_token
+
+		async def resolve_access_token() -> ResolvedAuth | None:
+			cookies = await prepare_cookies(account_name, provider_config, {})
+			if cookies is None:
+				return None
+			return ResolvedAuth(cookies=cookies, api_user=account.api_user, access_token=access_token)
+
+		methods.append(('Bearer access_token', resolve_access_token))
+
+	if static_cookies:
+
+		async def resolve_static_cookies() -> ResolvedAuth | None:
+			cookies = await prepare_cookies(account_name, provider_config, static_cookies)
+			return None if cookies is None else ResolvedAuth(cookies=cookies, api_user=account.api_user)
+
+		label = 'new_api_refresh cookie' if REFRESH_COOKIE_NAME in static_cookies else 'session cookies'
+		methods.append((label, resolve_static_cookies))
+
+	return methods
+
+
 async def check_in_account(account: AccountConfig, account_index: int, app_config: AppConfig):
-	"""为单个账号执行签到操作"""
+	"""为单个账号执行签到操作，按优先级依次尝试所有已配置的认证方式。"""
 	account_name = account.get_display_name(account_index)
 	print(f'\n[PROCESSING] Starting to process {account_name}')
 
@@ -688,65 +769,50 @@ async def check_in_account(account: AccountConfig, account_index: int, app_confi
 
 	print(f'[INFO] {account_name}: Using provider "{account.provider}" ({provider_config.domain})')
 
-	# 同步成功的 CookieCloud session 优先，否则使用账号密码登录、access_token 或静态 cookies。
-	all_cookies = None
-	resolved_api_user: str | None = None
-	resolved_access_token: str | None = None
-	resolved_session_sid: str | None = None
-	should_logout = False
-	auth_method = None
-	if account.cookiecloud and account.cookies:
-		all_cookies = await prepare_cookies(account_name, provider_config, parse_cookies(account.cookies))
-		auth_method = 'CookieCloud session'
-	elif account.has_login_credentials():
-		identifier = account.get_login_identifier()
-		assert identifier is not None and account.password is not None
-		print(f'[INFO] {account_name}: Attempting username/email password login (priority)...')
-		login_result = await login_with_credentials(
-			account_name,
-			provider_config,
-			account.provider,
-			identifier,
-			account.password,
-		)
-		if login_result:
-			all_cookies = login_result.cookies
-			resolved_api_user = login_result.api_user
-			resolved_access_token = login_result.access_token
-			resolved_session_sid = login_result.session_sid
-			should_logout = login_result.should_logout
-			auth_method = 'username/password (Bearer)' if resolved_access_token else 'email/password'
-		else:
-			print(f'[FAILED] {account_name}: Credential login failed, will not use stale session cookies')
-			return False, None, None
-	elif account.access_token:
-		all_cookies = await prepare_cookies(account_name, provider_config, parse_cookies(account.cookies))
-		resolved_access_token = account.access_token
-		auth_method = 'Bearer access_token'
-	else:
-		user_cookies = parse_cookies(account.cookies)
-		if not user_cookies:
-			print(f'[FAILED] {account_name}: Invalid configuration format')
-			return False, None, None
-		all_cookies = await prepare_cookies(account_name, provider_config, user_cookies)
-		auth_method = 'session cookies'
-
-	if all_cookies is None or (not all_cookies and not resolved_access_token):
+	methods = build_auth_methods(account, account_name, provider_config)
+	if not methods:
+		hint = ' (CookieCloud sync produced no cookies for this account)' if account.cookiecloud else ''
+		print(f'[FAILED] {account_name}: No usable auth method configured{hint}')
 		return False, None, None
 
-	print(f'[AUTH] {account_name}: Using auth method -> {auth_method}')
+	labels = ' -> '.join(label for label, _ in methods)
+	print(f'[INFO] {account_name}: Auth methods (in order): {labels}')
 
-	return run_check_in_requests(
-		all_cookies,
-		account,
-		account_name,
-		provider_config,
-		api_user_override=resolved_api_user,
-		access_token=resolved_access_token,
-		session_sid=resolved_session_sid,
-		should_logout=should_logout,
-		use_proxy=provider_config.use_proxy,
-	)
+	last_result: tuple[bool, dict | None, dict | None] = (False, None, None)
+	total = len(methods)
+	for index, (label, resolve) in enumerate(methods, start=1):
+		has_next = index < total
+		next_hint = ', trying next auth method' if has_next else ''
+		print(f'[AUTH] {account_name}: [{index}/{total}] Using auth method -> {label}')
+		try:
+			auth = await resolve()
+		except Exception as e:
+			print(f'[WARN] {account_name}: Auth method "{label}" raised an error: {str(e)[:120]}{next_hint}')
+			continue
+		if auth is None or (not auth.cookies and not auth.access_token):
+			print(f'[WARN] {account_name}: Auth method "{label}" could not obtain credentials{next_hint}')
+			continue
+
+		result = run_check_in_requests(
+			auth.cookies,
+			account,
+			account_name,
+			provider_config,
+			api_user_override=auth.api_user,
+			access_token=auth.access_token,
+			session_sid=auth.session_sid,
+			should_logout=auth.should_logout,
+			use_proxy=provider_config.use_proxy,
+		)
+		if result[0]:
+			if index > 1:
+				print(f'[SUCCESS] {account_name}: Check-in succeeded with fallback auth method -> {label}')
+			return result
+		last_result = result
+		print(f'[WARN] {account_name}: Check-in with auth method "{label}" failed{next_hint}')
+
+	print(f'[FAILED] {account_name}: All {total} auth method(s) failed')
+	return last_result
 
 
 def run_check_in_requests(
@@ -766,7 +832,7 @@ def run_check_in_requests(
 		with _create_httpx_client(account_name, use_proxy=use_proxy) as client:
 			_apply_cookies_to_client(client, all_cookies, provider_config.domain)
 
-			resolved_token = access_token or account.access_token
+			resolved_token = access_token
 			resolved_sid = session_sid
 			api_user = api_user_override or account.api_user
 
@@ -855,20 +921,24 @@ async def main():
 		for provider_name, provider in sorted(app_config.providers.items()):
 			print(f'[INFO] Provider "{provider_name}": use_proxy={provider.use_proxy}')
 
+	# CookieCloud 只是认证来源之一：同步失败仅告警，账号仍可回退到账号密码 / access_token / 静态 cookies。
+	cookiecloud_errors: list[str] = []
 	try:
-		synced_count = await sync_cookiecloud_accounts(app_config)
-		if synced_count:
-			print(f'[CookieCloud] Updated sessions for {synced_count} account(s) in ANYROUTER_ACCOUNTS')
+		sync_result = await sync_cookiecloud_accounts(app_config, strict=False)
+		if sync_result.synced:
+			print(f'[CookieCloud] Synced auth cookies for {sync_result.synced} account(s)')
+		cookiecloud_errors = sync_result.errors
 	except CookieCloudError as exc:
-		error_msg = f'[FAILED] CookieCloud sync failed: {exc}'
-		print(error_msg)
-		notify.push_message('AnyRouter Check-in Alert', error_msg, msg_type='text')
-		sys.exit(1)
+		cookiecloud_errors = [str(exc)]
+	for error in cookiecloud_errors:
+		print(f'[WARN] CookieCloud sync failed: {error} (continuing with other auth methods)')
 
 	accounts = load_accounts_config()
 	if not accounts:
 		error_msg = '[FAILED] Unable to load account configuration, program exits'
 		print(error_msg)
+		if cookiecloud_errors:
+			error_msg += '\n' + '\n'.join(f'[WARN] CookieCloud sync failed: {e}' for e in cookiecloud_errors)
 		notify.push_message('AnyRouter Check-in Alert', error_msg, msg_type='text')
 		sys.exit(1)
 
@@ -878,10 +948,10 @@ async def main():
 
 	success_count = 0
 	total_count = len(accounts)
-	notification_content = []
+	notification_content = [f'[WARN] CookieCloud sync failed: {e}' for e in cookiecloud_errors]
 	current_balances = {}
 	account_check_in_details = {}
-	need_notify = False
+	need_notify = bool(cookiecloud_errors)
 	balance_changed = False
 
 	for i, account in enumerate(accounts):

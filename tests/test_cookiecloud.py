@@ -1,8 +1,12 @@
+import base64
+import hashlib
 import json
 import os
 
 import httpx
 import pytest
+from cryptography.hazmat.primitives import padding
+from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 from dotenv import dotenv_values
 
 from utils.config import AppConfig, load_accounts_config
@@ -10,6 +14,7 @@ from utils.cookiecloud import (
 	CookieCloudError,
 	decrypt_cookiecloud,
 	fetch_cookiecloud,
+	find_auth_cookies,
 	find_session,
 	sync_cookiecloud_accounts,
 )
@@ -20,6 +25,36 @@ ENCRYPTED = (
 	'xweU8TBPfVU1YU9Am1pxASXKRT+Tbq9vEwkQTkOm5AjkzbZKIr5xpNuIzDrjeAPLMgVn0ezJUnQ5hQwBMcVl'
 	'lLegRgVwEyZJtxOgzXCcDvAx'
 )
+
+
+def encrypt_cookiecloud(uuid: str, password: str, data: dict, salt: bytes = b'12345678') -> str:
+	"""Test helper mirroring CryptoJS passphrase encryption (verified against ENCRYPTED via decrypt)."""
+	passphrase = hashlib.md5(f'{uuid}-{password}'.encode(), usedforsecurity=False).hexdigest()[:16].encode()
+	key_iv = b''
+	block = b''
+	while len(key_iv) < 48:
+		block = hashlib.md5(block + passphrase + salt, usedforsecurity=False).digest()
+		key_iv += block
+	padder = padding.PKCS7(128).padder()
+	padded = padder.update(json.dumps(data, separators=(',', ':')).encode()) + padder.finalize()
+	encryptor = Cipher(algorithms.AES(key_iv[:32]), modes.CBC(key_iv[32:48])).encryptor()
+	return base64.b64encode(b'Salted__' + salt + encryptor.update(padded) + encryptor.finalize()).decode()
+
+
+CLOUD_DATA = {
+	'cookie_data': {
+		'anyrouter.top': [
+			{'domain': '.anyrouter.top', 'name': 'session', 'value': 'fixture-session', 'path': '/'},
+			{
+				'domain': 'anyrouter.top',
+				'name': 'new_api_refresh',
+				'value': 'fixture-refresh',
+				'path': '/api/user/auth',
+			},
+		]
+	}
+}
+CLOUD_ENCRYPTED = encrypt_cookiecloud('test-uuid', 'test-password', CLOUD_DATA)
 
 
 @pytest.fixture(autouse=True)
@@ -45,7 +80,7 @@ def mock_cloud(monkeypatch):
 			requests.append(request)
 			if error:
 				raise error
-			return response or httpx.Response(200, json={'encrypted': ENCRYPTED})
+			return response or httpx.Response(200, json={'encrypted': CLOUD_ENCRYPTED})
 
 		def make_client(**kwargs):
 			assert kwargs['trust_env'] is False
@@ -61,6 +96,12 @@ def mock_cloud(monkeypatch):
 def test_decrypt_matches_independent_fixture():
 	data = decrypt_cookiecloud('test-uuid', 'test-password', ENCRYPTED)
 	assert data['cookie_data']['anyrouter.top'][0]['value'] == 'fixture-session'
+
+
+def test_encrypt_helper_matches_independent_fixture():
+	data = decrypt_cookiecloud('test-uuid', 'test-password', ENCRYPTED)
+	assert encrypt_cookiecloud('test-uuid', 'test-password', data) == ENCRYPTED
+	assert decrypt_cookiecloud('test-uuid', 'test-password', CLOUD_ENCRYPTED) == CLOUD_DATA
 
 
 @pytest.mark.parametrize('encrypted', ['', 'not-base64', 'e30=', ENCRYPTED[:-4]])
@@ -152,9 +193,17 @@ def test_find_session_rejects_distinct_values():
 		find_session({'cookies': [session(value='one'), session(value='two')]}, 'anyrouter.top')
 
 
+def test_find_auth_cookies_bearer_requires_new_api_refresh():
+	only_session = {'anyrouter.top': [session()]}
+	with pytest.raises(CookieCloudError, match='No valid new_api_refresh for anyrouter.top'):
+		find_auth_cookies(only_session, 'anyrouter.top', bearer=True)
+	assert find_auth_cookies(only_session, 'anyrouter.top', bearer=False) == {'session': 'fresh'}
+
+
 async def test_disabled_sync_does_not_change_environment(monkeypatch):
 	monkeypatch.setenv('ANYROUTER_ACCOUNTS', 'original')
-	assert await sync_cookiecloud_accounts(AppConfig.load_from_env()) == 0
+	result = await sync_cookiecloud_accounts(AppConfig.load_from_env())
+	assert (result.synced, result.targets, result.errors) == (0, 0, [])
 	assert os.environ['ANYROUTER_ACCOUNTS'] == 'original'
 
 
@@ -163,10 +212,24 @@ def test_account_loader_rejects_non_boolean_cookiecloud(monkeypatch):
 	assert load_accounts_config() is None
 
 
+def test_account_loader_accepts_cookiecloud_only_account_without_api_user(monkeypatch):
+	monkeypatch.setenv('ANYROUTER_ACCOUNTS', '[{"name":"cloud","cookiecloud":true}]')
+	accounts = load_accounts_config()
+	assert accounts is not None and accounts[0].cookiecloud is True and accounts[0].api_user is None
+
+
 async def test_partial_config_fails(monkeypatch):
 	monkeypatch.setenv('COOKIE_CLOUD_HOST', 'http://cookiecloud.test')
 	with pytest.raises(CookieCloudError, match='requires'):
 		await sync_cookiecloud_accounts(AppConfig.load_from_env())
+
+
+async def test_partial_config_non_strict_marks_targets(monkeypatch):
+	monkeypatch.setenv('COOKIE_CLOUD_HOST', 'http://cookiecloud.test')
+	monkeypatch.setenv('ANYROUTER_ACCOUNTS', '[{"name":"main"}]')
+	result = await sync_cookiecloud_accounts(AppConfig.load_from_env(), strict=False)
+	assert result.synced == 0 and 'requires' in result.errors[0]
+	assert json.loads(os.environ['ANYROUTER_ACCOUNTS']) == [{'name': 'main', 'cookiecloud': True}]
 
 
 @pytest.mark.parametrize(
@@ -189,7 +252,7 @@ async def test_invalid_accounts_fail(cloud_env, monkeypatch, accounts):
 @pytest.mark.parametrize(
 	'account, message',
 	[
-		({'email': 'user@example.test', 'password': 'secret'}, 'requires api_user'),
+		({'provider': 'agentrouter', 'cookiecloud': True}, 'requires api_user'),
 		({'api_user': '123', 'cookiecloud': 'true'}, 'true or false'),
 		({'api_user': '123', 'provider': {}, 'cookiecloud': True}, 'provider must be'),
 		({'api_user': '123', 'provider': 'unknown', 'cookiecloud': True}, 'unknown provider'),
@@ -203,41 +266,40 @@ async def test_invalid_target_fails_before_network(cloud_env, mock_cloud, monkey
 	assert requests == []
 
 
-async def test_sync_injects_session_preserves_fields_and_skips_other_providers(cloud_env, mock_cloud, monkeypatch):
+async def test_bearer_provider_sync_does_not_need_api_user(cloud_env, mock_cloud, monkeypatch):
+	monkeypatch.setenv('ANYROUTER_ACCOUNTS', '[{"username":"u","password":"p"}]')
+	result = await sync_cookiecloud_accounts(AppConfig.load_from_env())
+	assert result.synced == 1
+	assert json.loads(os.environ['ANYROUTER_ACCOUNTS'])[0]['cookiecloud_cookies'] == {
+		'new_api_refresh': 'fixture-refresh'
+	}
+
+
+async def test_sync_stores_cloud_cookies_separately_and_skips_other_providers(cloud_env, mock_cloud, monkeypatch):
 	accounts = [
 		{
 			'name': 'main',
-			'api_user': '123',
 			'email': 'user@example.test',
 			'password': 'secret',
-			'cookies': {'other': 'ok'},
+			'cookies': {'new_api_refresh': 'static-refresh'},
 		},
 		{'provider': 'agentrouter', 'api_user': '456', 'cookies': {'session': 'agent-session'}},
 	]
 	monkeypatch.setenv('ANYROUTER_ACCOUNTS', json.dumps(accounts))
-	assert await sync_cookiecloud_accounts(AppConfig.load_from_env()) == 1
+	assert (await sync_cookiecloud_accounts(AppConfig.load_from_env())).synced == 1
 	updated = json.loads(os.environ['ANYROUTER_ACCOUNTS'])
-	assert updated[0] == {**accounts[0], 'cookies': {'other': 'ok', 'session': 'fixture-session'}, 'cookiecloud': True}
+	assert updated[0] == {
+		**accounts[0],
+		'cookiecloud': True,
+		'cookiecloud_cookies': {'new_api_refresh': 'fixture-refresh'},
+	}
 	assert updated[1] == accounts[1]
 	loaded = load_accounts_config()
 	assert loaded is not None
 	assert loaded[0].cookiecloud is True
+	assert loaded[0].cookies == {'new_api_refresh': 'static-refresh'}
+	assert loaded[0].cookiecloud_cookies == {'new_api_refresh': 'fixture-refresh'}
 	assert loaded[0].has_login_credentials()
-
-
-async def test_sync_accepts_cookie_header_string(cloud_env, mock_cloud, monkeypatch):
-	monkeypatch.setenv('ANYROUTER_ACCOUNTS', json.dumps([{'api_user': '123', 'cookies': 'other=a=b; session=old'}]))
-	await sync_cookiecloud_accounts(AppConfig.load_from_env())
-	assert json.loads(os.environ['ANYROUTER_ACCOUNTS'])[0]['cookies'] == {'other': 'a=b', 'session': 'fixture-session'}
-
-
-@pytest.mark.parametrize('cookies', [[], False, 123])
-async def test_sync_rejects_invalid_cookie_type(cloud_env, mock_cloud, monkeypatch, cookies):
-	original = json.dumps([{'api_user': '123', 'cookies': cookies}])
-	monkeypatch.setenv('ANYROUTER_ACCOUNTS', original)
-	with pytest.raises(CookieCloudError, match='cookies must be'):
-		await sync_cookiecloud_accounts(AppConfig.load_from_env())
-	assert os.environ['ANYROUTER_ACCOUNTS'] == original
 
 
 async def test_duplicate_account_domain_rejected(cloud_env, mock_cloud, monkeypatch):
@@ -248,25 +310,41 @@ async def test_duplicate_account_domain_rejected(cloud_env, mock_cloud, monkeypa
 	assert requests == []
 
 
+async def test_duplicate_account_domain_non_strict_skips_host(cloud_env, mock_cloud, monkeypatch):
+	accounts = [{'username': 'a', 'password': 'p'}, {'username': 'b', 'password': 'p'}]
+	monkeypatch.setenv('ANYROUTER_ACCOUNTS', json.dumps(accounts))
+	result = await sync_cookiecloud_accounts(AppConfig.load_from_env(), strict=False)
+	assert result.synced == 0 and 'Multiple accounts' in result.errors[0]
+
+
+async def test_explicit_cookiecloud_wins_over_default(cloud_env, mock_cloud, monkeypatch):
+	accounts = [{'username': 'a', 'password': 'p'}, {'username': 'b', 'password': 'p', 'cookiecloud': True}]
+	monkeypatch.setenv('ANYROUTER_ACCOUNTS', json.dumps(accounts))
+	assert (await sync_cookiecloud_accounts(AppConfig.load_from_env())).synced == 1
+	updated = json.loads(os.environ['ANYROUTER_ACCOUNTS'])
+	assert 'cookiecloud_cookies' not in updated[0]
+	assert updated[1]['cookiecloud_cookies'] == {'new_api_refresh': 'fixture-refresh'}
+
+
 async def test_explicit_opt_out_for_second_account(cloud_env, mock_cloud, monkeypatch):
 	second = {'api_user': '456', 'cookiecloud': False, 'cookies': {'session': 'second'}}
 	monkeypatch.setenv('ANYROUTER_ACCOUNTS', json.dumps([{'api_user': '123'}, second]))
-	assert await sync_cookiecloud_accounts(AppConfig.load_from_env()) == 1
+	assert (await sync_cookiecloud_accounts(AppConfig.load_from_env())).synced == 1
 	assert json.loads(os.environ['ANYROUTER_ACCOUNTS'])[1] == second
 
 
 async def test_no_selected_accounts_avoids_network(cloud_env, mock_cloud, monkeypatch):
 	_, requests = mock_cloud
 	monkeypatch.setenv('ANYROUTER_ACCOUNTS', '[{"cookiecloud":false}]')
-	assert await sync_cookiecloud_accounts(AppConfig.load_from_env()) == 0
+	assert (await sync_cookiecloud_accounts(AppConfig.load_from_env())).synced == 0
 	assert requests == []
 
 
 async def test_sync_custom_provider(cloud_env, mock_cloud, monkeypatch):
 	monkeypatch.setenv('PROVIDERS', '{"custom":{"domain":"https://anyrouter.top"}}')
 	monkeypatch.setenv('ANYROUTER_ACCOUNTS', '[{"provider":"custom","api_user":"123","cookiecloud":true}]')
-	assert await sync_cookiecloud_accounts(AppConfig.load_from_env()) == 1
-	assert json.loads(os.environ['ANYROUTER_ACCOUNTS'])[0]['cookies']['session'] == 'fixture-session'
+	assert (await sync_cookiecloud_accounts(AppConfig.load_from_env())).synced == 1
+	assert json.loads(os.environ['ANYROUTER_ACCOUNTS'])[0]['cookiecloud_cookies'] == {'session': 'fixture-session'}
 
 
 async def test_failed_sync_is_atomic(cloud_env, mock_cloud, monkeypatch):
@@ -275,6 +353,89 @@ async def test_failed_sync_is_atomic(cloud_env, mock_cloud, monkeypatch):
 	with pytest.raises(CookieCloudError, match='No valid session for agentrouter.org'):
 		await sync_cookiecloud_accounts(AppConfig.load_from_env())
 	assert os.environ['ANYROUTER_ACCOUNTS'] == original
+
+
+async def test_non_strict_sync_keeps_successful_hosts(cloud_env, mock_cloud, monkeypatch):
+	monkeypatch.setenv(
+		'ANYROUTER_ACCOUNTS', '[{"name":"a"},{"provider":"agentrouter","api_user":"456","cookiecloud":true}]'
+	)
+	result = await sync_cookiecloud_accounts(AppConfig.load_from_env(), strict=False)
+	assert result.synced == 1 and result.targets == 2
+	assert 'No valid session for agentrouter.org' in result.errors[0]
+	updated = json.loads(os.environ['ANYROUTER_ACCOUNTS'])
+	assert updated[0]['cookiecloud_cookies'] == {'new_api_refresh': 'fixture-refresh'}
+	assert updated[1]['cookiecloud'] is True and 'cookiecloud_cookies' not in updated[1]
+
+
+async def test_non_strict_fetch_failure_keeps_accounts_loadable(cloud_env, mock_cloud, monkeypatch):
+	install, _ = mock_cloud
+	install(response=httpx.Response(502))
+	monkeypatch.setenv(
+		'ANYROUTER_ACCOUNTS',
+		json.dumps(
+			[
+				{'cookiecloud': True, 'username': 'u', 'password': 'p'},
+				{'name': 'only-cloud', 'provider': 'agentrouter', 'api_user': '456', 'cookiecloud': True},
+			]
+		),
+	)
+	result = await sync_cookiecloud_accounts(AppConfig.load_from_env(), strict=False)
+	assert result.synced == 0 and result.errors == ['CookieCloud returned HTTP 502']
+	accounts = load_accounts_config()
+	assert accounts is not None and len(accounts) == 2
+	assert accounts[0].has_login_credentials() and accounts[0].cookiecloud_cookies is None
+	assert accounts[1].cookiecloud is True
+
+
+async def test_non_strict_fetch_failure_single_default_account_stays_loadable(cloud_env, mock_cloud, monkeypatch):
+	install, _ = mock_cloud
+	install(response=httpx.Response(502))
+	monkeypatch.setenv('ANYROUTER_ACCOUNTS', '[{"name":"only-cloud"}]')
+	result = await sync_cookiecloud_accounts(AppConfig.load_from_env(), strict=False)
+	assert result.synced == 0 and result.errors == ['CookieCloud returned HTTP 502']
+	accounts = load_accounts_config()
+	assert accounts is not None and len(accounts) == 1
+	assert accounts[0].cookiecloud is True
+
+
+async def test_cookiecloud_refresh_not_shadowed_by_backup_access_token(monkeypatch):
+	import checkin
+
+	called_paths = []
+
+	def handler(request: httpx.Request) -> httpx.Response:
+		called_paths.append((request.method, request.url.path, request.headers.get('authorization')))
+		if request.method == 'POST' and request.url.path == '/api/user/auth/refresh':
+			return httpx.Response(
+				200,
+				json={'success': True, 'data': {'access_token': 'refreshed-jwt', 'user': {'id': 197608}}},
+			)
+		if request.method == 'GET' and request.url.path == '/api/user/self':
+			assert request.headers['authorization'] == 'Bearer refreshed-jwt'
+			return httpx.Response(200, json={'success': True, 'data': {'id': 197608, 'quota': 500000, 'used_quota': 0}})
+		if request.method == 'POST' and request.url.path == '/api/user/checkin':
+			assert request.headers['authorization'] == 'Bearer refreshed-jwt'
+			return httpx.Response(200, json={'success': True, 'message': 'ok'})
+		raise AssertionError(f'Unexpected request: {request.method} {request.url}')
+
+	client_class = httpx.Client
+
+	def make_client(**kwargs):
+		kwargs.pop('http2', None)
+		return client_class(**kwargs, transport=httpx.MockTransport(handler))
+
+	monkeypatch.setattr(checkin.httpx, 'Client', make_client)
+	provider = AppConfig.load_from_env().providers['anyrouter']
+	account = _full_account()
+	success, _, _ = checkin.run_check_in_requests(
+		{'acw_tc': 'tc1', 'new_api_refresh': 'cloud-refresh'},
+		account,
+		'Main',
+		provider,
+		access_token=None,
+	)
+	assert success is True
+	assert called_paths[0] == ('POST', '/api/user/auth/refresh', None)
 
 
 def test_cli_writes_only_accounts_and_keeps_source(cloud_env, mock_cloud, monkeypatch, tmp_path, capsys):
@@ -290,10 +451,10 @@ def test_cli_writes_only_accounts_and_keeps_source(cloud_env, mock_cloud, monkey
 	assert values['OTHER_SETTING'] == 'value'
 	accounts_str = values['ANYROUTER_ACCOUNTS']
 	assert accounts_str is not None
-	assert json.loads(accounts_str)[0]['cookies']['session'] == 'fixture-session'
+	assert json.loads(accounts_str)[0]['cookiecloud_cookies'] == {'new_api_refresh': 'fixture-refresh'}
 	assert '# Keep this comment' in target.read_text(encoding='utf-8')
-	assert 'fixture-session' not in source.read_text(encoding='utf-8')
-	assert 'fixture-session' not in capsys.readouterr().out
+	assert 'fixture-refresh' not in source.read_text(encoding='utf-8')
+	assert 'fixture-refresh' not in capsys.readouterr().out
 
 
 def test_cli_no_configuration_returns_failure(monkeypatch, tmp_path):
@@ -318,61 +479,146 @@ def test_cli_failed_fetch_does_not_write_file(cloud_env, mock_cloud, monkeypatch
 	assert target.read_text(encoding='utf-8') == 'OTHER_SETTING=keep\n'
 
 
-async def test_cookiecloud_session_takes_priority_over_email(monkeypatch):
-	import checkin
+# ---------------------------------------------------------------------------
+# Per-account auth fallback chain
+# ---------------------------------------------------------------------------
+
+
+def _full_account():
 	from utils.config import AccountConfig
 
-	account = AccountConfig(
-		cookies={'session': 'cloud-session'},
-		api_user='123',
+	return AccountConfig(
+		cookies={'new_api_refresh': 'static-refresh'},
 		email='user@example.test',
 		password='secret',
+		access_token='static-token',
 		cookiecloud=True,
+		cookiecloud_cookies={'new_api_refresh': 'cloud-refresh'},
 	)
 
+
+def test_build_auth_methods_order():
+	import checkin
+
+	provider = AppConfig.load_from_env().providers['anyrouter']
+	labels = [label for label, _ in checkin.build_auth_methods(_full_account(), 'A', provider)]
+	assert labels == [
+		'CookieCloud cookies',
+		'username/email + password',
+		'Bearer access_token',
+		'new_api_refresh cookie',
+	]
+
+
+def test_build_auth_methods_ignores_cloud_cookies_when_disabled():
+	import checkin
+
+	account = _full_account()
+	account.cookiecloud = False
+	provider = AppConfig.load_from_env().providers['anyrouter']
+	labels = [label for label, _ in checkin.build_auth_methods(account, 'A', provider)]
+	assert 'CookieCloud cookies' not in labels
+
+
+async def test_cookiecloud_takes_priority_over_email(monkeypatch):
+	import checkin
+
 	async def prepare(account_name, provider, cookies):
-		assert cookies == {'session': 'cloud-session'}
+		assert cookies == {'new_api_refresh': 'cloud-refresh'}
 		return {**cookies, 'waf': 'fresh'}
 
 	async def forbidden_login(*args):
-		pytest.fail('CookieCloud account must use synced session instead of email login')
+		pytest.fail('CookieCloud account must use synced cookies before email login')
 
 	def requests(cookies, *args, **kwargs):
-		assert cookies == {'session': 'cloud-session', 'waf': 'fresh'}
+		assert cookies == {'new_api_refresh': 'cloud-refresh', 'waf': 'fresh'}
 		return True, None, None
 
 	monkeypatch.setattr(checkin, 'prepare_cookies', prepare)
 	monkeypatch.setattr(checkin, 'login_with_credentials', forbidden_login)
 	monkeypatch.setattr(checkin, 'run_check_in_requests', requests)
-	assert await checkin.check_in_account(account, 0, AppConfig.load_from_env()) == (True, None, None)
+	assert await checkin.check_in_account(_full_account(), 0, AppConfig.load_from_env()) == (True, None, None)
 
 
-async def test_email_login_keeps_priority_when_cookiecloud_disabled(monkeypatch):
+async def test_falls_back_to_password_when_cookiecloud_fails(monkeypatch):
 	import checkin
 	from utils.browser import BrowserLoginResult
-	from utils.config import AccountConfig
 
-	account = AccountConfig(
-		cookies={'session': 'old-session'}, api_user='123', email='user@example.test', password='secret'
-	)
+	attempts = []
+
+	async def prepare(account_name, provider, cookies):
+		return dict(cookies)
 
 	async def login(*args):
-		return BrowserLoginResult(cookies={'session': 'email-session'}, api_user='456')
+		return BrowserLoginResult(cookies={'new_api_refresh': 'login-refresh'}, api_user='197608', access_token='jwt')
 
 	def requests(cookies, *args, **kwargs):
-		assert cookies == {'session': 'email-session'}
-		assert kwargs['api_user_override'] == '456'
-		return True, None, None
+		attempts.append((cookies, kwargs['access_token']))
+		if cookies.get('new_api_refresh') == 'cloud-refresh':
+			return False, {'success': False, 'error': 'refresh rotated', 'status_code': 401}, None
+		return True, {'success': True}, {'success': True}
 
+	monkeypatch.setattr(checkin, 'prepare_cookies', prepare)
 	monkeypatch.setattr(checkin, 'login_with_credentials', login)
 	monkeypatch.setattr(checkin, 'run_check_in_requests', requests)
+	success, before, after = await checkin.check_in_account(_full_account(), 0, AppConfig.load_from_env())
+	assert success is True and before == {'success': True}
+	assert attempts == [({'new_api_refresh': 'cloud-refresh'}, None), ({'new_api_refresh': 'login-refresh'}, 'jwt')]
+
+
+async def test_tries_every_method_and_returns_last_failure(monkeypatch):
+	import checkin
+
+	attempts = []
+
+	async def prepare(account_name, provider, cookies):
+		return dict(cookies)
+
+	async def failed_login(*args):
+		return None
+
+	def requests(cookies, *args, **kwargs):
+		attempts.append(kwargs['access_token'] or cookies['new_api_refresh'])
+		return False, {'success': False, 'error': f'fail-{len(attempts)}'}, None
+
+	monkeypatch.setattr(checkin, 'prepare_cookies', prepare)
+	monkeypatch.setattr(checkin, 'login_with_credentials', failed_login)
+	monkeypatch.setattr(checkin, 'run_check_in_requests', requests)
+	success, before, _ = await checkin.check_in_account(_full_account(), 0, AppConfig.load_from_env())
+	assert success is False and before == {'success': False, 'error': 'fail-3'}
+	assert attempts == ['cloud-refresh', 'static-token', 'static-refresh']
+
+
+async def test_resolver_exception_falls_through(monkeypatch):
+	import checkin
+	from utils.config import AccountConfig
+
+	account = AccountConfig(username='u', password='p', cookies={'new_api_refresh': 'static-refresh'})
+
+	async def boom(*args):
+		raise RuntimeError('browser crashed')
+
+	async def prepare(account_name, provider, cookies):
+		return dict(cookies)
+
+	monkeypatch.setattr(checkin, 'login_with_credentials', boom)
+	monkeypatch.setattr(checkin, 'prepare_cookies', prepare)
+	monkeypatch.setattr(checkin, 'run_check_in_requests', lambda cookies, *a, **k: (True, None, None))
 	assert await checkin.check_in_account(account, 0, AppConfig.load_from_env()) == (True, None, None)
+
+
+async def test_no_usable_auth_method_fails_account():
+	import checkin
+	from utils.config import AccountConfig
+
+	account = AccountConfig(cookiecloud=True)
+	assert await checkin.check_in_account(account, 0, AppConfig.load_from_env()) == (False, None, None)
 
 
 async def test_main_syncs_before_loading_accounts(cloud_env, mock_cloud, monkeypatch):
 	import checkin
 
-	monkeypatch.setenv('ANYROUTER_ACCOUNTS', '[{"api_user":"123"}]')
+	monkeypatch.setenv('ANYROUTER_ACCOUNTS', '[{"name":"main"}]')
 	seen = []
 
 	async def check_account(account, index, config):
@@ -385,20 +631,29 @@ async def test_main_syncs_before_loading_accounts(cloud_env, mock_cloud, monkeyp
 		await checkin.main()
 	assert exc.value.code == 0
 	assert len(seen) == 1
-	assert seen[0].cookies == {'session': 'fixture-session'}
+	assert seen[0].cookiecloud_cookies == {'new_api_refresh': 'fixture-refresh'}
 	assert seen[0].cookiecloud is True
 
 
-async def test_main_notifies_and_exits_on_sync_error(cloud_env, mock_cloud, monkeypatch):
+async def test_main_continues_with_other_auth_when_sync_fails(cloud_env, mock_cloud, monkeypatch):
 	import checkin
 
 	install, _ = mock_cloud
-	install(response=httpx.Response(503))
-	monkeypatch.setenv('ANYROUTER_ACCOUNTS', '[{"api_user":"123"}]')
+	install(response=httpx.Response(502))
+	monkeypatch.setenv('ANYROUTER_ACCOUNTS', '[{"cookiecloud":true,"username":"u","password":"p"}]')
 	notifications = []
+	seen = []
+
+	async def check_account(account, index, config):
+		seen.append(account)
+		return True, None, None
+
+	monkeypatch.setattr(checkin, 'check_in_account', check_account)
+	monkeypatch.setattr(checkin, 'load_balance_hash', lambda: None)
 	monkeypatch.setattr(checkin.notify, 'push_message', lambda *args, **kwargs: notifications.append(args))
 	with pytest.raises(SystemExit) as exc:
 		await checkin.main()
-	assert exc.value.code == 1
+	assert exc.value.code == 0
+	assert len(seen) == 1 and seen[0].has_login_credentials()
 	assert 'CookieCloud sync failed' in notifications[0][1]
-	assert 'HTTP 503' in notifications[0][1]
+	assert 'HTTP 502' in notifications[0][1]

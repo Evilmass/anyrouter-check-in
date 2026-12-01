@@ -286,10 +286,8 @@ def test_find_auth_cookies_prefers_new_api_refresh_for_bearer_provider():
 		]
 	}
 
-	assert find_auth_cookies(cookie_data, 'anyrouter.top', prefer_refresh=True) == {
-		'new_api_refresh': 'fresh-refresh-token'
-	}
-	assert find_auth_cookies(cookie_data, 'anyrouter.top', prefer_refresh=False) == {'session': 'stale-legacy'}
+	assert find_auth_cookies(cookie_data, 'anyrouter.top', bearer=True) == {'new_api_refresh': 'fresh-refresh-token'}
+	assert find_auth_cookies(cookie_data, 'anyrouter.top', bearer=False) == {'session': 'stale-legacy'}
 
 
 def test_extract_auth_bundle_and_bearer_token():
