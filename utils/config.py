@@ -16,9 +16,13 @@ class ProviderConfig:
 	name: str
 	domain: str
 	login_path: str = '/login'
+	login_api_path: str | None = None
+	refresh_path: str | None = None
+	logout_path: str | None = None
 	sign_in_path: str | None = '/api/user/sign_in'
 	user_info_path: str = '/api/user/self'
 	api_user_key: str = 'new-api-user'
+	auth_mode: Literal['session', 'bearer'] = 'session'
 	bypass_method: Literal['waf_cookies'] | None = None
 	waf_cookie_names: List[str] | None = None
 	use_proxy: bool = False
@@ -54,9 +58,13 @@ class ProviderConfig:
 			name=name,
 			domain=data['domain'],
 			login_path=data.get('login_path', defaults.login_path if defaults else '/login'),
+			login_api_path=data.get('login_api_path', defaults.login_api_path if defaults else None),
+			refresh_path=data.get('refresh_path', defaults.refresh_path if defaults else None),
+			logout_path=data.get('logout_path', defaults.logout_path if defaults else None),
 			sign_in_path=data.get('sign_in_path', defaults.sign_in_path if defaults else '/api/user/sign_in'),
 			user_info_path=data.get('user_info_path', defaults.user_info_path if defaults else '/api/user/self'),
 			api_user_key=data.get('api_user_key', defaults.api_user_key if defaults else 'new-api-user'),
+			auth_mode=data.get('auth_mode', defaults.auth_mode if defaults else 'session'),
 			bypass_method=data.get('bypass_method', defaults.bypass_method if defaults else None),
 			waf_cookie_names=data.get('waf_cookie_names', defaults.waf_cookie_names if defaults else None),
 			use_proxy=data.get('use_proxy', default_use_proxy),
@@ -70,6 +78,10 @@ class ProviderConfig:
 	def needs_manual_check_in(self) -> bool:
 		"""判断是否需要手动调用签到接口"""
 		return self.sign_in_path is not None
+
+	def uses_bearer_auth(self) -> bool:
+		"""判断是否使用 Bearer Token 鉴权（New API v1.0+）"""
+		return self.auth_mode == 'bearer'
 
 
 @dataclass
@@ -85,10 +97,14 @@ class AppConfig:
 			'anyrouter': ProviderConfig(
 				name='anyrouter',
 				domain='https://anyrouter.top',
-				login_path='/login',
-				sign_in_path='/api/user/sign_in',
+				login_path='/sign-in',
+				login_api_path='/api/user/login?turnstile=',
+				refresh_path='/api/user/auth/refresh',
+				logout_path='/api/user/auth/logout',
+				sign_in_path='/api/user/checkin',
 				user_info_path='/api/user/self',
 				api_user_key='new-api-user',
+				auth_mode='bearer',
 				bypass_method='waf_cookies',
 				waf_cookie_names=['acw_tc', 'cdn_sec_tc', 'acw_sc__v2'],
 				use_proxy=False,
@@ -101,6 +117,7 @@ class AppConfig:
 				sign_in_path=None,  # 无需签到接口，查询用户信息时自动完成签到
 				user_info_path='/api/user/self',
 				api_user_key='new-api-user',
+				auth_mode='session',
 				bypass_method='waf_cookies',
 				waf_cookie_names=['acw_tc'],
 				use_proxy=True,
@@ -149,12 +166,14 @@ class AppConfig:
 class AccountConfig:
 	"""账号配置"""
 
-	cookies: dict | str | None
+	cookies: dict | str | None = None
 	api_user: str | None = None
 	provider: str = 'anyrouter'
 	name: str | None = None
 	email: str | None = None
+	username: str | None = None
 	password: str | None = None
+	access_token: str | None = None
 	cookiecloud: bool = False
 
 	@classmethod
@@ -169,17 +188,31 @@ class AccountConfig:
 			provider=provider,
 			name=name if name else None,
 			email=data.get('email'),
+			username=data.get('username'),
 			password=data.get('password'),
+			access_token=data.get('access_token'),
 			cookiecloud=data.get('cookiecloud', False),
 		)
 
+	def get_login_identifier(self) -> str | None:
+		"""获取用于账号密码登录的用户名或邮箱"""
+		return self.username or self.email
+
 	def has_login_credentials(self) -> bool:
-		"""是否配置了邮箱密码登录"""
-		return bool(self.email and self.password)
+		"""是否配置了用户名/邮箱密码登录"""
+		return bool(self.get_login_identifier() and self.password)
 
 	def get_display_name(self, index: int) -> str:
 		"""获取显示名称"""
 		return self.name if self.name else f'Account {index + 1}'
+
+
+def _has_refresh_cookie(cookies: object) -> bool:
+	if isinstance(cookies, dict):
+		return bool(cookies.get('new_api_refresh'))
+	if isinstance(cookies, str):
+		return 'new_api_refresh=' in cookies
+	return False
 
 
 def load_accounts_config() -> list[AccountConfig] | None:
@@ -211,19 +244,23 @@ def load_accounts_config() -> list[AccountConfig] | None:
 				print(f'ERROR: Account {i + 1} cookiecloud field must be true or false')
 				return None
 
+			has_cookies = bool(account_dict.get('cookies'))
+			has_login = bool(
+				(account_dict.get('username') or account_dict.get('email')) and account_dict.get('password')
+			)
+			has_access_token = bool(account_dict.get('access_token'))
+			has_refresh = _has_refresh_cookie(account_dict.get('cookies'))
+
 			if 'api_user' not in account_dict:
-				has_login = account_dict.get('email') and account_dict.get('password')
-				if not has_login:
+				if not (has_login or has_access_token or has_refresh):
 					print(
-						f'ERROR: Account {i + 1} missing required field (api_user) - only email+password login can omit it'
+						f'ERROR: Account {i + 1} missing required field (api_user) - '
+						f'only username/email+password, access_token, or new_api_refresh cookie can omit it'
 					)
 					return None
 
-			has_cookies = 'cookies' in account_dict and account_dict['cookies']
-			has_login = account_dict.get('email') and account_dict.get('password')
-
-			if not has_cookies and not has_login:
-				print(f'ERROR: Account {i + 1} must have either cookies or email+password')
+			if not has_cookies and not has_login and not has_access_token:
+				print(f'ERROR: Account {i + 1} must have cookies, access_token, or username/email+password')
 				return None
 
 			if 'name' in account_dict and not account_dict['name']:

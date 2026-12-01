@@ -32,6 +32,9 @@ EMAIL_LOGIN_ENTRY_SELECTORS = (
 	'button:has(.semi-icon-mail):not(form.semi-form button)',
 )
 LOGIN_PAGE_READY_SELECTORS = (
+	'input[name="username"]',
+	'input[name="password"]',
+	'form button[type="submit"]',
 	'.semi-card button:has(.semi-icon-mail)',
 	'.semi-card',
 	'button:has(.semi-icon-mail)',
@@ -44,8 +47,11 @@ SUBMIT_SELECTORS = (
 	'button[type="submit"]',
 )
 SESSION_COOKIE_NAME = 'session'
+SESSION_COOKIE_NAMES = ('session', 'new_api_refresh', 'new_api_has_session')
 USER_SELF_API_SUFFIX = '/api/user/self'
+AUTH_BUNDLE_API_SUFFIXES = ('/api/user/login', '/api/user/auth/refresh')
 CONSOLE_PATH = '/console'
+AUTHENTICATED_PATHS = ('/console', '/security', '/personal', '/token', '/dashboard')
 DEFAULT_SCREENSHOT_DIR = 'checkin_screenshots'
 DEFAULT_TIMEOUT_MS = 60_000
 _pending_notify_screenshots: list[Path] = []
@@ -79,8 +85,14 @@ _SITE_READY_JS = f"""() => {{
 		const rect = wafBlockers.getBoundingClientRect?.();
 		if (rect && rect.width > 0 && rect.height > 0) return false;
 	}}
-	if (/\\/login/.test(location.pathname)) {{
-		return countVisible('.semi-card') > 0 || countVisible('#username') > 0 || countVisible('button') >= 2;
+	if (/\\/(login|sign-in|signin)/.test(location.pathname)) {{
+		return (
+			countVisible('.semi-card') > 0 ||
+			countVisible('#username') > 0 ||
+			countVisible('input[name="username"]') > 0 ||
+			countVisible('input[name="password"]') > 0 ||
+			countVisible('button') >= 2
+		);
 	}}
 	return countVisible('a') > 0 || countVisible('button') > 0;
 }}"""
@@ -90,7 +102,13 @@ _LOGIN_SHELL_READY_JS = f"""() => {{
 	const text = document.body?.innerText || '';
 	const blocked = /请进行验证|为了更好的访问体验|访问受限|Access denied|verify you are human/i.test(text);
 	if (blocked) return false;
-	return countVisible('.semi-card') > 0 || countVisible('#username') > 0 || countVisible('button') >= 2;
+	return (
+		countVisible('.semi-card') > 0 ||
+		countVisible('#username') > 0 ||
+		countVisible('input[name="username"]') > 0 ||
+		countVisible('input[name="password"]') > 0 ||
+		countVisible('button') >= 2
+	);
 }}"""
 
 _OPEN_EMAIL_FORM_JS = """() => {
@@ -143,6 +161,9 @@ _OPEN_EMAIL_FORM_JS = """() => {
 class BrowserLoginResult:
 	cookies: dict[str, str]
 	api_user: str | None = None
+	access_token: str | None = None
+	session_sid: str | None = None
+	should_logout: bool = False
 
 
 @dataclass(frozen=True)
@@ -369,17 +390,51 @@ async def navigate_login_page(
 
 async def has_session_cookie(page: Page) -> bool:
 	cookies = await page.context.cookies()
-	return any(c.get('name') == SESSION_COOKIE_NAME and c.get('value') for c in cookies)
+	return any(c.get('name') in SESSION_COOKIE_NAMES and c.get('value') for c in cookies)
 
 
 def _extract_user_profile(payload: object) -> dict | None:
 	if not isinstance(payload, dict):
 		return None
 	data = payload.get('data')
-	if payload.get('success') is True and isinstance(data, dict) and data.get('id'):
-		return data
+	if payload.get('success') is True and isinstance(data, dict):
+		if data.get('id'):
+			return data
+		nested_user = data.get('user')
+		if isinstance(nested_user, dict) and nested_user.get('id'):
+			return nested_user
 	if payload.get('id'):
 		return payload
+	return None
+
+
+def extract_auth_bundle(payload: object) -> tuple[str | None, str | None, dict | None]:
+	"""从 New API v1.0 login/refresh 响应中提取 access_token、session_sid 和用户信息。"""
+	if not isinstance(payload, dict) or payload.get('success') is not True:
+		return None, None, None
+	data = payload.get('data')
+	if not isinstance(data, dict):
+		return None, None, None
+	raw_token = data.get('access_token')
+	access_token = raw_token.strip() if isinstance(raw_token, str) and raw_token.strip() else None
+	session_obj = data.get('session')
+	raw_sid = session_obj.get('sid') if isinstance(session_obj, dict) else None
+	session_sid = raw_sid.strip() if isinstance(raw_sid, str) and raw_sid.strip() else None
+	user_obj = data.get('user') if isinstance(data.get('user'), dict) else None
+	if user_obj is None and data.get('id'):
+		user_obj = data
+	return access_token, session_sid, user_obj
+
+
+def extract_bearer_token(headers: dict[str, str] | None) -> str | None:
+	"""从请求头中提取 Bearer Token。"""
+	if not headers:
+		return None
+	for key, value in headers.items():
+		if key.lower() == 'authorization' and isinstance(value, str):
+			parts = value.strip().split(None, 1)
+			if len(parts) == 2 and parts[0].lower() == 'bearer' and parts[1].strip():
+				return parts[1].strip()
 	return None
 
 
@@ -393,13 +448,23 @@ async def _parse_user_self_response(response) -> dict | None:
 	return _extract_user_profile(payload)
 
 
+async def _parse_auth_bundle_response(response) -> tuple[str | None, str | None, dict | None]:
+	if not any(suffix in response.url for suffix in AUTH_BUNDLE_API_SUFFIXES) or response.status != 200:
+		return None, None, None
+	try:
+		payload = await response.json()
+	except Exception:  # nosec B110
+		return None, None, None
+	return extract_auth_bundle(payload)
+
+
 async def is_logged_in(page: Page) -> bool:
-	"""快速判断：是否在 /console，或仍停留在登录页。"""
+	"""快速判断：是否在控制台页面，或仍停留在登录页。"""
 	url = page.url.lower()
-	if CONSOLE_PATH in url:
-		return True
 	if '/login' in url or '/signin' in url or '/sign-in' in url:
 		return False
+	if any(path in url for path in AUTHENTICATED_PATHS):
+		return True
 
 	try:
 		if await page.locator('.semi-card button:has(.semi-icon-mail)').first.is_visible():
@@ -427,19 +492,36 @@ async def wait_for_logged_in(page: Page, timeout_ms: int = SESSION_WAIT_TIMEOUT_
 	return False
 
 
-async def verify_browser_login(page: Page, console_url: str, timeout_ms: int) -> dict | None:
-	"""跳转 /console 并拦截 /api/user/self，用浏览器会话确认登录用户。"""
+async def verify_browser_login_session(
+	page: Page, console_url: str, timeout_ms: int
+) -> tuple[dict | None, str | None, str | None]:
+	"""跳转控制台并拦截 /api/user/self 与 refresh 响应，返回 (user_profile, access_token, session_sid)。"""
 	verify_timeout = min(timeout_ms, SESSION_WAIT_TIMEOUT_MS)
 	captured_profile: dict | None = None
+	captured_token: str | None = None
+	captured_sid: str | None = None
 	verified = asyncio.Event()
 
 	async def on_response(response) -> None:
-		nonlocal captured_profile
-		if captured_profile is not None:
-			return
+		nonlocal captured_profile, captured_token, captured_sid
+		bundle_token, bundle_sid, bundle_user = await _parse_auth_bundle_response(response)
+		if bundle_token:
+			captured_token = bundle_token
+		if bundle_sid:
+			captured_sid = bundle_sid
+		if bundle_user and captured_profile is None:
+			captured_profile = bundle_user
+
 		profile = await _parse_user_self_response(response)
 		if profile:
 			captured_profile = profile
+			try:
+				req_headers = response.request.headers
+				bearer = extract_bearer_token(req_headers)
+				if bearer:
+					captured_token = bearer
+			except Exception:  # nosec B110
+				pass
 			verified.set()
 
 	page.on('response', on_response)
@@ -463,17 +545,26 @@ async def verify_browser_login(page: Page, console_url: str, timeout_ms: int) ->
 		if is_debug_enabled():
 			user_id = captured_profile.get('id')
 			username = captured_profile.get('username', '')
-			print(f'[INFO] Login verified via {USER_SELF_API_SUFFIX}: id={user_id}, username={username}')
+			print(
+				f'[INFO] Login verified via {USER_SELF_API_SUFFIX}: '
+				f'id={user_id}, username={username}, bearer={"yes" if captured_token else "no"}'
+			)
 		else:
 			print('[INFO] Login verified')
-		return captured_profile
+		return captured_profile, captured_token, captured_sid
 
-	if CONSOLE_PATH in page.url.lower():
-		print(f'[WARN] Reached {CONSOLE_PATH} but {USER_SELF_API_SUFFIX} returned no user profile')
+	if any(path in page.url.lower() for path in AUTHENTICATED_PATHS):
+		print(f'[WARN] Reached {page.url} but {USER_SELF_API_SUFFIX} returned no user profile')
 	else:
 		debug_print(f'[WARN] Login verification failed: current URL={page.url}')
 		print('[WARN] Login verification failed')
-	return None
+	return None, captured_token, captured_sid
+
+
+async def verify_browser_login(page: Page, console_url: str, timeout_ms: int) -> dict | None:
+	"""跳转 /console 并拦截 /api/user/self，用浏览器会话确认登录用户。"""
+	profile, _, _ = await verify_browser_login_session(page, console_url, timeout_ms)
+	return profile
 
 
 async def wait_for_waf_ready(page: Page, timeout_ms: int = WAF_READY_TIMEOUT_MS) -> None:
