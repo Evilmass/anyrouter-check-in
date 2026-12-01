@@ -17,11 +17,12 @@
 
 ## 功能特性
 
-- ✅ 多平台（兼容 NewAPI 与 OneAPI）
+- ✅ 多平台（兼容 NewAPI v1.0+ Bearer 鉴权与旧版 NewAPI / OneAPI）
 - ✅ 单个/多账号自动签到
 - ✅ 多种机器人通知（可选）
 - ✅ 绕过 WAF 限制
-- ✅ 从 CookieCloud 自动同步 session
+- ✅ 支持直连 `/api/user/login` 登录（自动登出临时会话）与浏览器回退登录
+- ✅ 从 CookieCloud 自动同步登录 Cookie（兼容 `new_api_refresh` 与旧版 `session`）
 
 ## 使用方法
 
@@ -61,13 +62,13 @@
 
 ### 4. 多账号配置格式
 
-支持单个与多个账号配置，可选 `name` 和 `provider` 字段：
+支持单个与多个账号配置，可选 `name`、`provider`、`cookiecloud` 等字段：
 
 ```json
 [
   {
-    "name": "我的主账号",
-    "email": "account1@example.com",
+    "name": "AnyRouter 主账号",
+    "username": "your_username",
     "password": "account1_password"
   },
   {
@@ -81,11 +82,13 @@
 
 **字段说明**：
 
-- `email` + `password`：推荐的浏览器登录方式，登录成功后会自动获取 cookies 与用户标识
-- `cookies`：兼容旧版的 session cookies 登录方式
-- `api_user`：session cookies 登录时用于请求头的 new-api-user 参数；邮箱密码登录可省略
-- `provider` (可选)：指定使用的服务商，默认为 `anyrouter`
-- `name` (可选)：自定义账号显示名称，用于通知和日志中标识账号
+- `username` / `email` + `password`：**推荐方式**，无需填写 `api_user`。对于 `anyrouter` 等 New API v1.0+ 平台，脚本会先获取 WAF Cookies，再直连 `POST /api/user/login?turnstile=` 获取短期 Bearer `access_token` 完成签到，并在结束后自动调用 `POST /api/user/auth/logout` 释放临时会话；遇到 Turnstile 或二次验证时自动回退至浏览器登录。
+- `access_token` (可选)：直接使用 Bearer Token 鉴权（无需 `api_user`）。
+- `cookies`：Cookie 鉴权方式。New API v1.0+ 平台支持 `{"new_api_refresh": "..."}`（签到前自动调用 `/api/user/auth/refresh` 换取 Bearer Token，可省略 `api_user`）；旧版 NewAPI / OneAPI 平台使用 `{"session": "..."}`。
+- `api_user`：旧版 `session` Cookie 登录时必填（用于 `new-api-user` 请求头）；使用 `username`/`email` + `password`、`access_token` 或 `new_api_refresh` 时可省略。
+- `provider` (可选)：指定使用的服务商，默认为 `anyrouter`。
+- `name` (可选)：自定义账号显示名称，用于通知和日志中标识账号。
+- `cookiecloud` (可选)：布尔值，是否对该账号启用 CookieCloud 同步；配置 `COOKIE_CLOUD_*` 后默认仅对 `anyrouter` 开启，若同时使用账号密码登录可显式设为 `false`。
 
 **默认值说明**：
 
@@ -93,7 +96,9 @@
 - 如果未提供 `name` 字段，会使用 `Account 1`、`Account 2` 等默认名称
 - `anyrouter` 与 `agentrouter` 配置已内置，无需填写
 
-如果使用 session cookies 登录，接下来获取 cookies 与 api_user 的值。
+> **提示**：AnyRouter 已升级至 New API v1.0+，旧版 `session` Cookie 与 `new-api-user` 请求头已不再作为面板鉴权凭据，推荐优先使用 `username`（或 `email`）+ `password` 配置。
+
+如果使用旧版 `session` cookies 登录（如 `agentrouter` 或其他旧版 NewAPI 平台），可按以下方式获取 `session` 与 `api_user` 的值：
 
 通过 F12 工具，切到 Application 面板，拿到 session 的值，最好重新登录下，该值 1 个月有效期，但有可能提前失效，失效后报 401 错误，到时请再重新获取。
 
@@ -135,9 +140,9 @@
 
 ## 配置示例
 
-### CookieCloud 自动同步 session
+### CookieCloud 自动同步登录 Cookie
 
-在浏览器中安装 [CookieCloud](https://github.com/easychen/CookieCloud) 扩展，登录 AnyRouter，并将 `anyrouter.top` 的 cookie 同步到你的 CookieCloud 服务。在 `.env` 或开发配置 `.dev.env` 中填写：
+在浏览器中安装 [CookieCloud](https://github.com/easychen/CookieCloud) 扩展，登录站点并将对应域名的 Cookie 同步到你的 CookieCloud 服务。在 `.env` 或开发配置 `.dev.env` 中填写：
 
 ```dotenv
 COOKIE_CLOUD_HOST=http://192.168.31.131:8765
@@ -146,7 +151,14 @@ COOKIE_CLOUD_PASSWORD=your_password
 ANYROUTER_ACCOUNTS=[{"name":"主账号","api_user":"12345"}]
 ```
 
-运行 `uv run checkin.py` 时，脚本先请求 CookieCloud 的 `/get/{uuid}`，在本地解密数据，再将最新 `session` 注入当前进程的 `ANYROUTER_ACCOUNTS`。同步成功的账号优先使用 CookieCloud session，已有邮箱、密码及其他 cookie 均保留。`api_user` 仍需填写为该浏览器账号的 `new-api-user` 值。
+运行 `uv run checkin.py` 时，脚本先请求 CookieCloud 的 `/get/{uuid}`，在本地解密数据，再将最新认证 Cookie 注入当前进程的 `ANYROUTER_ACCOUNTS`：
+
+- 对于 `auth_mode: "bearer"` 的平台（如 `anyrouter`），会优先提取 `Path=/api/user/auth` 下的 `new_api_refresh` Cookie，并在签到前调用 `POST /api/user/auth/refresh` 换取短期 Bearer `access_token`；若未找到 `new_api_refresh`，则回退匹配旧版 `session` Cookie。
+- 对于 `auth_mode: "session"` 的旧版平台，提取根路径 `/` 下的 `session` Cookie。
+
+> **注意（Refresh Token 轮换）**：New API v1.0 的 `/api/user/auth/refresh` 每次刷新都会轮换 `new_api_refresh` Cookie，与浏览器共用同一会话时可能导致浏览器端原会话失效。因此对于 AnyRouter 账号，**更推荐使用 `username`/`email` + `password` 登录**；若环境里同时配置了 `COOKIE_CLOUD_*`，请为使用账号密码登录的账号显式添加 `"cookiecloud": false`。
+
+同步成功的账号优先使用 CookieCloud Cookie，已有用户名/邮箱、密码及其他 cookie 均保留。目前启用 CookieCloud 同步的账号仍需填写 `api_user`。
 
 需要将更新后的账号配置保存到本地 `.env` 时，可单独运行同步命令：
 
@@ -260,14 +272,22 @@ GitHub Actions 使用时，在 `production` 的 Environment secrets 中添加 `C
 **字段说明**：
 
 - `domain` (必需)：服务商的域名
-- `login_path` (可选)：登录页面路径，默认为 `/login`（仅在 `bypass_method` 为 `"waf_cookies"` 时使用）
-- `sign_in_path` (可选)：签到 API 路径，默认为 `/api/user/sign_in`
+- `login_path` (可选)：登录页面路径，默认为 `/login`（`anyrouter` 内置为 `/sign-in`）
+- `login_api_path` (可选)：直连账号密码登录接口路径（如 `/api/user/login?turnstile=`）；配置后优先通过 HTTP 接口登录，需要交互验证时自动回退浏览器登录
+- `refresh_path` (可选)：Refresh Cookie 换取 Bearer Token 的接口路径（如 `/api/user/auth/refresh`）
+- `logout_path` (可选)：登出释放临时会话的接口路径（如 `/api/user/auth/logout`）
+- `sign_in_path` (可选)：签到 API 路径，默认为 `/api/user/sign_in`（`anyrouter` 内置为 `/api/user/checkin`；设为 `null` 表示查询用户信息自动签到）
 - `user_info_path` (可选)：用户信息 API 路径，默认为 `/api/user/self`
-- `api_user_key` (可选)：API 用户标识请求头名称，默认为 `new-api-user`
+- `api_user_key` (可选)：API 用户标识请求头名称，默认为 `new-api-user`（仅 `session` 鉴权模式或无 Bearer Token 时发送）
+- `auth_mode` (可选)：鉴权模式，默认为 `"session"`
+  - `"bearer"`：New API v1.0+ 模式，使用 `Authorization: Bearer <token>` 鉴权，不再发送 `new-api-user`
+  - `"session"`：旧版 NewAPI / OneAPI 模式，使用 `session` Cookie 与 `api_user_key` 请求头鉴权
 - `bypass_method` (可选)：WAF 绕过方法
   - `"waf_cookies"`：使用 CloakBrowser 打开浏览器获取 WAF cookies 后再执行签到
   - 不设置或 `null`：直接使用用户 cookies 执行签到（适合无 WAF 保护的网站）
 - `waf_cookie_names` (可选)：绕过 WAF 所需 cookie 的名称列表，`bypass_method` 为 `waf_cookies` 时必须设置
+- `use_proxy` (可选)：是否对该平台启用代理（依赖 `CHECKIN_PROXY_URL`），默认为 `false`
+- `persist_profile` (可选)：浏览器登录时是否持久化用户目录，默认为 `false`
 
 **配置示例**（完整）：
 
@@ -275,11 +295,15 @@ GitHub Actions 使用时，在 `production` 的 Environment secrets 中添加 `C
 {
   "customrouter": {
     "domain": "https://custom.example.com",
-    "login_path": "/auth/login",
-    "sign_in_path": "/api/checkin",
-    "user_info_path": "/api/profile",
-    "api_user_key": "x-user-id",
-    "bypass_method": "waf_cookies"
+    "login_path": "/sign-in",
+    "login_api_path": "/api/user/login?turnstile=",
+    "refresh_path": "/api/user/auth/refresh",
+    "logout_path": "/api/user/auth/logout",
+    "sign_in_path": "/api/user/checkin",
+    "user_info_path": "/api/user/self",
+    "auth_mode": "bearer",
+    "bypass_method": "waf_cookies",
+    "waf_cookie_names": ["acw_tc", "cdn_sec_tc", "acw_sc__v2"]
   }
 }
 ```
@@ -287,12 +311,21 @@ GitHub Actions 使用时，在 `production` 的 Environment secrets 中添加 `C
 **内置配置说明**：
 
 - `anyrouter`：
-  - `bypass_method: "waf_cookies"`（需要先获取 WAF cookies，然后执行签到）
-  - `sign_in_path: "/api/user/sign_in"`
+  - `auth_mode: "bearer"`
+  - `login_path: "/sign-in"`
+  - `login_api_path: "/api/user/login?turnstile="`
+  - `refresh_path: "/api/user/auth/refresh"`
+  - `logout_path: "/api/user/auth/logout"`
+  - `sign_in_path: "/api/user/checkin"`
+  - `bypass_method: "waf_cookies"`（获取 `acw_tc`、`cdn_sec_tc`、`acw_sc__v2`）
+  - `persist_profile: true`
 - `agentrouter`：
-  - `bypass_method: "waf_cookies"`（需要获取 `acw_tc`）
+  - `auth_mode: "session"`
+  - `login_path: "/login"`
   - `sign_in_path: null`（查询用户信息时自动签到）
+  - `bypass_method: "waf_cookies"`（获取 `acw_tc`）
   - `use_proxy: true`
+  - `persist_profile: false`
 
 **重要提示**：
 
@@ -374,11 +407,11 @@ PROVIDERS={"agentrouter":{"use_proxy":true}}
 
 如果签到失败，请检查：
 
-1. 账号配置格式是否正确
-2. cookies 是否过期
-3. API User 是否正确
-4. 网站是否更改了签到接口
-5. 查看 Actions 运行日志获取详细错误信息
+1. 账号配置格式是否正确（JSON 必须合法，且包含 `username`/`email` + `password`、`access_token` 或 `cookies`）
+2. **HTTP 401/403（认证失效）**：AnyRouter 已升级至 New API v1.0+ 的 Bearer 鉴权，旧版 `session` Cookie 已失效；请改用 `username`/`email` + `password` 登录，或重新登录同步 `new_api_refresh` Cookie
+3. **HTTP 404（签到接口不存在）**：AnyRouter 签到接口已变更为 `/api/user/checkin`；若在 `PROVIDERS` 中覆盖过 `anyrouter` 的 `sign_in_path`，请同步更新或移除该覆盖项
+4. 旧版 `session` 模式平台（如 `agentrouter`）的 `cookies` 与 `api_user` 是否正确且未过期
+5. 开启 `DEBUG_MODE=true` 或查看 Actions 运行日志与调试截图获取详细错误信息
 
 ## 本地开发环境设置
 
