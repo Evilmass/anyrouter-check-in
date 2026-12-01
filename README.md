@@ -62,7 +62,9 @@
 
 ### 4. 多账号配置格式
 
-支持单个与多个账号配置，可选 `name`、`provider`、`cookiecloud` 等字段：
+支持单个与多个账号配置，可选 `name`、`provider`、`cookiecloud` 等字段。按登录方式提供以下常见配置示例：
+
+**1) 用户名 / 邮箱密码登录（推荐，无需 `api_user`）**
 
 ```json
 [
@@ -76,6 +78,70 @@
     "provider": "agentrouter",
     "email": "account2@example.com",
     "password": "account2_password"
+  }
+]
+```
+
+**2) Cookie / Bearer Token 登录**
+
+```json
+[
+  {
+    "name": "AnyRouter (Refresh Cookie)",
+    "cookies": {
+      "new_api_refresh": "你的new_api_refresh值"
+    }
+  },
+  {
+    "name": "AnyRouter (Bearer Token)",
+    "access_token": "your_bearer_token"
+  },
+  {
+    "name": "旧版 Session 站点",
+    "provider": "agentrouter",
+    "cookies": {
+      "session": "你的session值"
+    },
+    "api_user": "你的api_user值"
+  }
+]
+```
+
+**3) 混合配置（账号密码优先，session 作为备选）**
+
+```json
+[
+  {
+    "name": "混合配置账号",
+    "username": "your_username",
+    "password": "your_password",
+    "cookies": {
+      "session": "你的session值"
+    },
+    "api_user": "你的api_user值"
+  }
+]
+```
+
+**4) CookieCloud 自动同步（需同时配置 `COOKIE_CLOUD_HOST`、`COOKIE_CLOUD_UUID`、`COOKIE_CLOUD_PASSWORD`）**
+
+```json
+[
+  {
+    "name": "CookieCloud 同步账号",
+    "api_user": "12345"
+  },
+  {
+    "name": "不走 CookieCloud 的账号密码登录",
+    "username": "your_username",
+    "password": "your_password",
+    "cookiecloud": false
+  },
+  {
+    "name": "AgentRouter 开启 CookieCloud",
+    "provider": "agentrouter",
+    "api_user": "67890",
+    "cookiecloud": true
   }
 ]
 ```
