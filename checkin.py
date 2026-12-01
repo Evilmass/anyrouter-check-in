@@ -253,9 +253,29 @@ def get_user_info(client, headers, user_info_url: str):
 					'used_quota': used_quota,
 					'display': f':money: Current balance: ${quota}, Used: ${used_quota}',
 				}
-		return {'success': False, 'error': f'Failed to get user info: HTTP {response.status_code}'}
+			msg = data.get('message') or data.get('msg') or 'API returned success=false'
+			return {
+				'success': False,
+				'error': f'Failed to get user info: {msg}',
+				'status_code': response.status_code,
+			}
+
+		if response.status_code in (401, 403):
+			return {
+				'success': False,
+				'error': f'Failed to get user info: HTTP {response.status_code} (session/cookies invalid or expired)',
+				'status_code': response.status_code,
+			}
+
+		snippet = response.text.strip()[:120].replace('\n', ' ')
+		detail = f' - {snippet}' if snippet else ''
+		return {
+			'success': False,
+			'error': f'Failed to get user info: HTTP {response.status_code}{detail}',
+			'status_code': response.status_code,
+		}
 	except Exception as e:
-		return {'success': False, 'error': f'Failed to get user info: {str(e)[:50]}...'}
+		return {'success': False, 'error': f'Failed to get user info: {str(e)[:50]}...', 'status_code': None}
 
 
 async def prepare_cookies(account_name: str, provider_config, user_cookies: dict) -> dict | None:
@@ -313,7 +333,17 @@ def execute_check_in(client, account_name: str, provider_config, headers: dict):
 				print(f'[FAILED] {account_name}: Check-in failed - Invalid response format')
 				return False
 	else:
-		print(f'[FAILED] {account_name}: Check-in failed - HTTP {response.status_code}')
+		snippet = response.text.strip()[:150].replace('\n', ' ')
+		detail = f' - {snippet}' if snippet else ''
+		if response.status_code in (401, 403):
+			print(f'[FAILED] {account_name}: Check-in failed - HTTP {response.status_code} (session invalid or expired){detail}')
+		elif response.status_code == 404:
+			print(
+				f'[FAILED] {account_name}: Check-in failed - HTTP 404 (sign-in endpoint not found; '
+				f'verify sign_in_path config or the site may have changed its API){detail}'
+			)
+		else:
+			print(f'[FAILED] {account_name}: Check-in failed - HTTP {response.status_code}{detail}')
 		return False
 
 
@@ -458,7 +488,13 @@ def run_check_in_requests(
 			if user_info_before and user_info_before.get('success'):
 				print(user_info_before['display'])
 			elif user_info_before:
-				print(user_info_before.get('error', 'Unknown error'))
+				print(f'[FAILED] {account_name}: {user_info_before.get("error", "Unknown error")}')
+				if user_info_before.get('status_code') in (401, 403):
+					print(
+						f'[FAILED] {account_name}: Session/cookies invalid or expired - skipping check-in '
+						f'(refresh the CookieCloud session, or re-check email/password login)'
+					)
+					return False, user_info_before, None
 
 			if provider_config.needs_manual_check_in():
 				success = execute_check_in(client, account_name, provider_config, headers)

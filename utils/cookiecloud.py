@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 import time
+from datetime import datetime, timezone
 from urllib.parse import quote, urlparse
 
 import httpx
@@ -60,12 +61,29 @@ async def fetch_cookiecloud(host: str, uuid: str, password: str) -> dict:
 		raise CookieCloudError('CookieCloud returned invalid JSON') from exc
 	if not isinstance(data, dict) or not isinstance(data.get('encrypted'), str):
 		raise CookieCloudError('CookieCloud response is missing encrypted data')
-	return decrypt_cookiecloud(uuid, password, data['encrypted'])
+	result = decrypt_cookiecloud(uuid, password, data['encrypted'])
+	cookie_data = result.get('cookie_data', {})
+	group_count = len(cookie_data) if isinstance(cookie_data, dict) else 0
+	domains_seen: set[str] = set()
+	if isinstance(cookie_data, dict):
+		for items in cookie_data.values():
+			if not isinstance(items, list):
+				continue
+			for cookie in items:
+				if isinstance(cookie, dict) and isinstance(cookie.get('domain'), str):
+					domains_seen.add(cookie['domain'].lstrip('.').lower())
+	print(
+		f'[CookieCloud] Fetched data: {group_count} group(s), '
+		f'{len(domains_seen)} distinct cookie domain(s): {sorted(domains_seen) or "none"}'
+	)
+	return result
 
 
 def find_session(cookie_data: dict, hostname: str) -> str:
 	"""Match the actual cookie domain, ignore expired cookies and reject ambiguity."""
-	candidates: set[str] = set()
+	candidates: dict[str, float | None] = {}
+	seen_domains: set[str] = set()
+	expired_count = 0
 	for items in cookie_data.values():
 		if not isinstance(items, list):
 			continue
@@ -77,19 +95,36 @@ def find_session(cookie_data: dict, hostname: str) -> str:
 			if not isinstance(domain, str) or not isinstance(value, str) or not value:
 				continue
 			domain = domain.lstrip('.').lower()
+			seen_domains.add(domain)
 			if hostname != domain and (cookie.get('hostOnly') or not hostname.endswith(f'.{domain}')):
 				continue
 			if cookie.get('path', '/') != '/':
 				continue
 			expires = cookie.get('expirationDate')
 			if isinstance(expires, (int, float)) and expires > 0 and expires <= time.time():
+				expired_count += 1
 				continue
-			candidates.add(value)
+			candidates[value] = expires if isinstance(expires, (int, float)) else None
 	if not candidates:
-		raise CookieCloudError(f'No valid session for {hostname}; log in and sync the CookieCloud extension')
+		seen = ', '.join(sorted(seen_domains)) or 'none'
+		raise CookieCloudError(
+			f'No valid session for {hostname}; log in and sync the CookieCloud extension '
+			f'(session-cookie domains seen in data: {seen}; expired/skipped matches: {expired_count})'
+		)
 	if len(candidates) > 1:
 		raise CookieCloudError(f'Multiple sessions for {hostname}; keep one active browser account in CookieCloud')
-	return candidates.pop()
+	value, expires = next(iter(candidates.items()))
+	masked = f'{value[:6]}...{value[-4:]}' if len(value) > 10 else '***'
+	if isinstance(expires, (int, float)) and expires > 0:
+		expiry_str = datetime.fromtimestamp(expires, tz=timezone.utc).strftime('%Y-%m-%d %H:%M:%S UTC')
+		remaining_hours = (expires - time.time()) / 3600
+		print(
+			f'[CookieCloud] {hostname}: matched session {masked} (len={len(value)}), '
+			f'expires {expiry_str} (~{remaining_hours:.1f}h remaining)'
+		)
+	else:
+		print(f'[CookieCloud] {hostname}: matched session {masked} (len={len(value)}), no expiration set (session cookie)')
+	return value
 
 
 async def sync_cookiecloud_accounts(app_config: AppConfig) -> int:
@@ -152,7 +187,12 @@ async def sync_cookiecloud_accounts(app_config: AppConfig) -> int:
 			cookies = dict(part.strip().split('=', 1) for part in cookies.split(';') if '=' in part)
 		if not isinstance(cookies, dict):
 			raise CookieCloudError('Account cookies must be a JSON object or cookie header string')
-		account['cookies'] = {**cookies, 'session': find_session(data['cookie_data'], hostname)}
+		session_value = find_session(data['cookie_data'], hostname)
+		account['cookies'] = {**cookies, 'session': session_value}
 		account['cookiecloud'] = True
+		print(
+			f'[CookieCloud] {hostname}: session merged into account '
+			f'(api_user={account.get("api_user")!r}, cookie keys={sorted(account["cookies"].keys())})'
+		)
 	os.environ['ANYROUTER_ACCOUNTS'] = json.dumps(accounts, ensure_ascii=False, separators=(',', ':'))
 	return len(targets)
